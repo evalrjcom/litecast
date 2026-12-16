@@ -1,5 +1,5 @@
 // =============================================================================
-//  litecast_v1.3.3 — LiteCast Studio
+//  litecast_v1.3.4 — LiteCast Studio
 //  A lightweight OBS-style recorder / live streamer in Rust + FLTK.
 //
 //  Architecture (one process, ffmpeg used as an external worker binary):
@@ -25,6 +25,12 @@
 //  Runtime: ffmpeg >= 4.4 on PATH (or set in Settings).
 //
 //  Changelog
+//   1.3.4  Audit: local media/image names containing "://" bypassed the
+//          file: guard (ffmpeg protocol injection, e.g. concat:/subfile:);
+//          per-scene source-pixel budget (a profile could demand ~8.5 GB of
+//          frame buffers); destination list no longer shows user:pass@;
+//          worker-thread panics are logged; unique_path never returns an
+//          existing name; SRT + key field warns. Search "v1.3.4".
 //   1.3.3  UI: dark theme by default, with Settings → Theme (Dark / Light /
 //          System; System follows the Windows, macOS or GNOME preference).
 //          Fixed the Log column being squeezed to ~45 px since 1.3.0 (dock
@@ -122,6 +128,9 @@ const MAX_FPS: u32 = 120;
 const MAX_SCENES: usize = 64;
 const MAX_SOURCES: usize = 64;
 const MAX_PROFILE_BYTES: u64 = 4 << 20;
+/// v1.3.4: total source-frame pixels per scene (~4 x 8K, about 0.5 GB of BGRA).
+/// 64 sources x 8K x 4K used to be accepted: ~8.5 GB of frame buffers.
+const MAX_SCENE_PIXELS: u64 = 4 * 7680 * 4320;
 const LOG_CAP: usize = 2000;
 const LOG_VIEW_MAX_BYTES: i32 = 256 * 1024;
 const STREAM_MAX_RETRIES: u32 = 6;
@@ -229,12 +238,24 @@ struct LogInner {
 }
 impl Logger {
     fn log(&self, msg: impl AsRef<str>) {
-        let mut g = lock(&self.inner);
+        let g = lock(&self.inner);
+        Self::push(g, msg.as_ref());
+    }
+    /// v1.3.4: for the panic hook. A panic inside `log` itself would leave the
+    /// lock held, so never block on it from the hook.
+    fn try_log(&self, msg: &str) {
+        match self.inner.try_lock() {
+            Ok(g) => Self::push(g, msg),
+            Err(std::sync::TryLockError::Poisoned(e)) => Self::push(e.into_inner(), msg),
+            Err(_) => eprintln!("{msg}"),
+        }
+    }
+    fn push(mut g: MutexGuard<'_, LogInner>, msg: &str) {
         // Redact stream keys / credentials: ffmpeg echoes the output URL in errors.
         // v1.3.1 FIX: redact *before* truncating. Truncating first could cut a
         // key in half at the 600-char limit, and the surviving prefix no
         // longer matched, so part of the key was logged.
-        let mut line = msg.as_ref().to_string();
+        let mut line = msg.to_string();
         for s in &g.secrets {
             if s.len() >= 4 && line.contains(s.as_str()) {
                 line = line.replace(s.as_str(), "****");
@@ -585,6 +606,7 @@ fn sanitize(p: &mut Profile) {
     for sc in &mut p.scenes {
         sc.name = truncate_chars(&sc.name, 64);
         sc.sources.truncate(MAX_SOURCES);
+        let mut px_left = MAX_SCENE_PIXELS;
         for src in &mut sc.sources {
             if src.id == 0 || !seen.insert(src.id) {
                 src.id = next_id;
@@ -594,6 +616,14 @@ fn sanitize(p: &mut Profile) {
             src.name = truncate_chars(&src.name, 64);
             src.w = src.w.clamp(MIN_DIM, MAX_W);
             src.h = src.h.clamp(MIN_DIM, MAX_H);
+            // v1.3.4: shrink (keeping aspect) once the scene's budget is used.
+            let area = src.w as u64 * src.h as u64;
+            if area > px_left {
+                let f = (px_left as f64 / area as f64).sqrt();
+                src.w = ((src.w as f64 * f) as u32).max(MIN_DIM);
+                src.h = ((src.h as f64 * f) as u32).max(MIN_DIM);
+            }
+            px_left = px_left.saturating_sub(src.w as u64 * src.h as u64);
             src.x = src.x.clamp(-(MAX_W as i32), MAX_W as i32);
             src.y = src.y.clamp(-(MAX_H as i32), MAX_H as i32);
             match &mut src.kind {
@@ -741,10 +771,25 @@ fn local_file_arg(p: &str) -> String {
 /// or "subfile,..." cannot be read as ffmpeg protocols. "scheme://" inputs
 /// (network media) are passed through on purpose.
 fn file_arg(p: &str) -> String {
-    if p.contains("://") {
+    if is_network_url(p) {
         p.to_string()
     } else {
         format!("file:{p}")
+    }
+}
+
+/// v1.3.4 FIX (security): `p.contains("://")` let a *local* name such as
+/// "concat:/etc/hosts|x://y" or "subfile,,start,0,end,0,,:///etc/passwd"
+/// through unprefixed, so ffmpeg parsed it as a protocol (arbitrary local
+/// file read into the video). Only a leading, known network scheme counts.
+fn is_network_url(p: &str) -> bool {
+    const SCHEMES: &[&str] = &[
+        "http", "https", "rtmp", "rtmps", "rtmpt", "rtsp", "rtsps", "srt", "udp", "tcp", "rtp",
+        "mms", "mmsh", "mmst", "ftp", "sftp",
+    ];
+    match p.trim_start().split_once("://") {
+        Some((scheme, _)) => SCHEMES.iter().any(|s| scheme.eq_ignore_ascii_case(s)),
+        None => false,
     }
 }
 
@@ -2019,6 +2064,13 @@ fn stream_preflight(s: &Settings, ff: &FfInfo) -> Result<StreamPlan, String> {
             warns.push(format!(
                 "{}: {} expects a {} s keyframe interval (Settings → Keyint s is {})",
                 d.name, svc.label, svc.keyint_sec, s.keyint_sec
+            ));
+        }
+        if !d.key.trim().is_empty() && url.to_ascii_lowercase().starts_with("srt://") {
+            // v1.3.4: the key was silently dropped for SRT.
+            warns.push(format!(
+                "{}: SRT ignores the stream key field (put passphrase/streamid in the URL)",
+                d.name
             ));
         }
         targets.push((d.name.clone(), url));
@@ -3970,7 +4022,16 @@ fn unique_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
     (1..1000)
         .map(|i| dir.join(format!("{stem}_{i}.{ext}")))
         .find(|p| !p.exists())
-        .unwrap_or(p)
+        // v1.3.4 FIX: used to return the *existing* name after 1000 clashes
+        // (ffmpeg -n then failed with a vague "File exists"). Sub-second
+        // nanos make the fallback unique.
+        .unwrap_or_else(|| {
+            let ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            dir.join(format!("{stem}_{ns}.{ext}"))
+        })
 }
 
 fn fit_rect(cw: u32, ch: u32, fw: i32, fh: i32) -> (i32, i32, i32, i32) {
@@ -5009,8 +5070,25 @@ fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, Source
     }
 }
 
+/// v1.3.4: hide `user:pass@` (and any query) from a URL shown in the UI.
+fn display_url(url: &str) -> String {
+    let u = url.split('?').next().unwrap_or("");
+    match u.split_once("://") {
+        Some((sch, rest)) => {
+            let (auth, tail) = rest.split_once('/').unwrap_or((rest, ""));
+            let host = auth.rsplit_once('@').map_or(auth, |x| x.1);
+            if tail.is_empty() {
+                format!("{sch}://{host}")
+            } else {
+                format!("{sch}://{host}/{tail}")
+            }
+        }
+        None => u.to_string(),
+    }
+}
+
 fn dest_line(d: &Destination) -> String {
-    let u = d.url.split('?').next().unwrap_or("");
+    let u = &display_url(&d.url);
     format!(
         "@.{} {}  [{}]  {}",
         if d.enabled { "●" } else { "○" },
@@ -7173,6 +7251,19 @@ fn main() {
     let fl = app::App::default().with_scheme(app::Scheme::Gtk);
     let log = Logger::default();
     log.log(format!("{APP_NAME} v{APP_VERSION} starting"));
+    // v1.3.4: a worker-thread panic (compositor, mixer, capture) used to be
+    // silent: frozen preview or dead audio with nothing in the log.
+    {
+        let l = log.clone();
+        std::panic::set_hook(Box::new(move |info| {
+            let t = std::thread::current();
+            let msg = format!("PANIC in thread '{}': {info}", t.name().unwrap_or("?"));
+            l.try_log(&msg);
+            if std::env::var_os("LITECAST_LOG").is_none() {
+                eprintln!("{msg}"); // (the logger already echoes when it is set)
+            }
+        }));
+    }
 
     let prof = if profile_path.exists() {
         match load_profile(&profile_path) {
@@ -7610,6 +7701,96 @@ mod tests {
             r.q.iter().copied().collect::<Vec<_>>(),
             [0.0, 0.0, -4.0, 0.25]
         );
+    }
+
+    #[test]
+    fn v134_audit() {
+        // Protocol-injection guard: only a *leading* network scheme passes.
+        assert_eq!(file_arg("https://cdn/a.mp4"), "https://cdn/a.mp4");
+        assert_eq!(file_arg("RTSP://cam/1"), "RTSP://cam/1");
+        for evil in [
+            "concat:/etc/hosts|http://x/y",
+            "subfile,,start,0,end,0,,:///etc/passwd",
+            "data:text/plain;base64,AA==//://",
+            "pipe:0://",
+            "C://clip.mp4",
+            "file:///etc/passwd",
+        ] {
+            assert_eq!(file_arg(evil), format!("file:{evil}"), "{evil}");
+        }
+        // Scene pixel budget: 64 huge sources are shrunk, never rejected.
+        let mk = |id: u64| Source {
+            id,
+            name: "s".into(),
+            x: 0,
+            y: 0,
+            w: MAX_W,
+            h: MAX_H,
+            opacity: 255,
+            visible: true,
+            kind: SourceKind::Color { r: 1, g: 2, b: 3 },
+        };
+        let mut p = Profile {
+            format: 1,
+            settings: Settings::default(),
+            scenes: vec![Scene {
+                name: "x".into(),
+                sources: (1..=64).map(mk).collect(),
+            }],
+            current: 0,
+        };
+        sanitize(&mut p);
+        let total: u64 = p.scenes[0]
+            .sources
+            .iter()
+            .map(|s| s.w as u64 * s.h as u64)
+            .sum();
+        assert!(total <= MAX_SCENE_PIXELS + 64 * 4 * MAX_W as u64, "{total}");
+        assert!(
+            p.scenes[0]
+                .sources
+                .iter()
+                .all(|s| s.w >= MIN_DIM && s.h >= MIN_DIM)
+        );
+        assert_eq!(p.scenes[0].sources[0].w, MAX_W); // first sources keep their size
+        // A normal 1080p scene is untouched.
+        let mut q = p.clone();
+        q.scenes[0].sources = (1..=10)
+            .map(|i| Source {
+                w: 1920,
+                h: 1080,
+                ..mk(i)
+            })
+            .collect();
+        sanitize(&mut q);
+        assert!(
+            q.scenes[0]
+                .sources
+                .iter()
+                .all(|s| s.w == 1920 && s.h == 1080)
+        );
+        // UI never shows credentials.
+        assert_eq!(
+            display_url("rtmp://user:pw@live.example.com/app?k=SECRET"),
+            "rtmp://live.example.com/app"
+        );
+        assert_eq!(display_url("rtmps://a.b/c"), "rtmps://a.b/c");
+        // unique_path: never an existing name, even after 1000 clashes.
+        let dir = std::env::temp_dir().join(format!("lc134-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.mkv"), b"").unwrap();
+        for i in 1..1000 {
+            fs::write(dir.join(format!("a_{i}.mkv")), b"").unwrap();
+        }
+        assert!(!unique_path(&dir, "a", "mkv").exists());
+        let _ = fs::remove_dir_all(&dir);
+        // Logger::try_log never blocks, even when the lock is held.
+        let l = Logger::default();
+        let g = l.inner.lock().unwrap();
+        l.try_log("while locked");
+        drop(g);
+        l.try_log("after");
+        assert_eq!(l.since(0).1.len(), 1);
     }
 
     #[test]
