@@ -1,5 +1,5 @@
 // =============================================================================
-//  litecast_v1.3.4 — LiteCast Studio
+//  litecast_v1.4.0 — LiteCast Studio
 //  A lightweight OBS-style recorder / live streamer in Rust + FLTK.
 //
 //  Architecture (one process, ffmpeg used as an external worker binary):
@@ -25,6 +25,14 @@
 //  Runtime: ffmpeg >= 4.4 on PATH (or set in Settings).
 //
 //  Changelog
+//   1.4.0  UX release. Status bar shows REC / LIVE / warning badges with
+//          timers; the Record and Go Live buttons carry state and elapsed
+//          time; clickable ●/○ visibility dots (hidden sources dimmed);
+//          drag-snap to canvas edges/centre with guide lines (Alt = free);
+//          arrow-key nudge (Shift = 10 px); keys 1-9 switch scenes; Ctrl+N /
+//          Ctrl+Shift+N add scene / source; empty-scene hint; dB scale on the
+//          meters; accent-blue selection with a visible handle; opacity label
+//          beside its slider; tooltips; window size remembered. Search "v1.4.0".
 //   1.3.4  Audit: local media/image names containing "://" bypassed the
 //          file: guard (ffmpeg protocol injection, e.g. concat:/subfile:);
 //          per-scene source-pixel budget (a profile could demand ~8.5 GB of
@@ -322,6 +330,9 @@ struct Settings {
     audio_dsp: AudioDsp,
     /// v1.3.3: "dark" (default), "light" (classic) or "system".
     theme: String,
+    /// v1.4.0: main window size, restored on the next start.
+    win_w: u32,
+    win_h: u32,
     ffmpeg_path: String,
     vaapi_device: String,
 }
@@ -363,6 +374,8 @@ impl Default for Settings {
             mic_device: mic.into(),
             desktop_device: desk.into(),
             theme: "dark".into(),
+            win_w: 1280,
+            win_h: 820,
             audio_dsp: AudioDsp::default(),
             ffmpeg_path: "ffmpeg".into(),
             vaapi_device: "/dev/dri/renderD128".into(),
@@ -544,6 +557,8 @@ fn sanitize(p: &mut Profile) {
     if !REC_FORMATS.contains(&s.rec_format.as_str()) {
         s.rec_format = d.rec_format.clone();
     }
+    s.win_w = s.win_w.clamp(900, 7680); // v1.4.0: never restore an unusable size
+    s.win_h = s.win_h.clamp(600, 4320);
     if !THEMES.contains(&s.theme.as_str()) {
         s.theme = d.theme.clone(); // v1.3.3: whitelist
     }
@@ -3635,10 +3650,29 @@ fn wasapi_devices() -> DevList {
 
 /// Horizontal VU strip renderer (−60…0 dBFS): RMS bar in green/yellow/red
 /// zones, peak line, peak-hold tick, target marker, readout text.
+const METER_LW: i32 = 54; // label column
+const METER_TW: i32 = 92; // readout column
+
+/// v1.4.0: tick marks and labels for the −60…0 dB range of the meter bars.
+fn draw_meter_scale(x: i32, y: i32, w: i32, h: i32) {
+    use draw::*;
+    let bx = x + METER_LW;
+    let bw = (w - METER_LW - METER_TW).max(20);
+    set_font(Font::Helvetica, 9);
+    for db in [-60, -40, -20, -10, 0] {
+        let px = bx + ((db as f32 + 60.0) / 60.0 * bw as f32) as i32;
+        set_draw_color(Color::from_rgb(90, 94, 104));
+        draw_line(px, y + h - 4, px, y + h - 1);
+        set_draw_color(Color::from_rgb(150, 154, 166));
+        let lbl = db.to_string();
+        let (lx, lw) = (px - 14, 28);
+        draw_text2(&lbl, lx, y, lw, h - 3, Align::Center | Align::Inside);
+    }
+}
+
 fn draw_meter_row(x: i32, y: i32, w: i32, h: i32, m: &ChanMeter, target: f32, live: bool) {
     use draw::*;
-    let lw = 54; // label column
-    let tw = 92; // readout column
+    let (lw, tw) = (METER_LW, METER_TW);
     let bx = x + lw;
     let bw = (w - lw - tw).max(20);
     let pos = |d: f32| bx + ((d.clamp(-60.0, 0.0) + 60.0) / 60.0 * bw as f32) as i32;
@@ -4034,6 +4068,34 @@ fn unique_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
         })
 }
 
+/// v1.4.0: snap a dragged source to the canvas. Its left edge, right edge or
+/// centre is pulled to the canvas start, end or centre when within `thresh`
+/// canvas pixels. Returns the new position and the guide line to draw.
+fn snap_axis(pos: i32, size: i32, canvas: i32, thresh: i32) -> (i32, Option<i32>) {
+    let cands = [(pos, 0), (pos + size, canvas), (pos + size / 2, canvas / 2)];
+    let mut best: Option<(i32, i32, i32)> = None; // (|delta|, delta, guide)
+    for (have, want) in cands {
+        let d = want - have;
+        if d.abs() <= thresh && best.is_none_or(|(a, _, _)| d.abs() < a) {
+            best = Some((d.abs(), d, want));
+        }
+    }
+    match best {
+        Some((_, d, g)) => (pos + d, Some(g)),
+        None => (pos, None),
+    }
+}
+
+/// v1.4.0: filled pill (rounded ends) for status badges.
+fn draw_pill(x: i32, y: i32, w: i32, h: i32, c: Color) {
+    use draw::*;
+    set_draw_color(c);
+    let r = h / 2;
+    draw_rectf(x + r, y, (w - h).max(0), h);
+    draw_pie(x, y, h, h, 90.0, 270.0);
+    draw_pie(x + w - h, y, h, h, 270.0, 450.0);
+}
+
 fn fit_rect(cw: u32, ch: u32, fw: i32, fh: i32) -> (i32, i32, i32, i32) {
     if cw == 0 || ch == 0 || fw <= 0 || fh <= 0 {
         return (0, 0, 0, 0);
@@ -4104,6 +4166,10 @@ enum Msg {
     PreviewPush(i32, i32, bool),
     PreviewDrag(i32, i32),
     PreviewRelease,
+    /// v1.4.0: go to scene N (1-based hotkeys 1-9).
+    SceneGoto(usize),
+    /// v1.4.0: arrow-key nudge of the selected source (canvas pixels).
+    Nudge(i32, i32),
 }
 
 #[derive(Clone)]
@@ -4132,6 +4198,18 @@ struct Overlay {
     cw: u32,
     ch: u32,
     sel: Option<(i32, i32, i32, i32)>,
+    /// v1.4.0: scene has no sources: show a hint instead of bare black.
+    empty: bool,
+    /// v1.4.0: snap guides (vertical x, horizontal y) in canvas pixels.
+    guides: (Option<i32>, Option<i32>),
+}
+
+/// v1.4.0: what the status bar shows. Pills are drawn as coloured badges.
+#[derive(Default)]
+struct StatusModel {
+    /// (text, kind) with kind 0 = recording, 1 = live, 2 = warning.
+    pills: Vec<(String, u8)>,
+    text: String,
 }
 
 struct Ui {
@@ -4152,6 +4230,7 @@ struct Ui {
     logview: TextDisplay,
     /// v1.3.3: section headers, kept so a theme change can recolour them.
     headers: Vec<Frame>,
+    status_model: Rc<RefCell<StatusModel>>,
 }
 
 // ----------------------------------------------------------------------------
@@ -4306,9 +4385,10 @@ fn build_ui(
     pv: Arc<PreviewShared>,
     ov: Arc<Mutex<Overlay>>,
     meters: Arc<Mutex<Meters>>,
+    win_size: (u32, u32),
 ) -> Ui {
     let mut win = Window::default()
-        .with_size(1280, 820)
+        .with_size(win_size.0 as i32, win_size.1 as i32)
         .with_label(&format!("{APP_NAME} v{APP_VERSION}"));
     win.size_range(900, 600, 0, 0);
     let mut main = Flex::default_fill().column();
@@ -4376,6 +4456,29 @@ fn build_ui(
         Shortcut::Ctrl | 'm',
         Msg::AudioMixer,
     );
+    // v1.4.0: keyboard-first workflow.
+    add(
+        &mut mb,
+        "&Scenes/Add &Scene…",
+        Shortcut::Ctrl | 'n',
+        Msg::SceneAdd,
+    );
+    add(
+        &mut mb,
+        "&Scenes/Add S&ource…",
+        Shortcut::Ctrl | Shortcut::Shift | 'n',
+        Msg::SourceAdd,
+    );
+    for n in 1..=9usize {
+        // Invisible menu items still own their shortcut: keys 1-9 switch scenes.
+        let q = q.clone();
+        mb.add(
+            &format!("&Scenes/Go to scene {n}"),
+            Shortcut::None | char::from_digit(n as u32, 10).unwrap_or('1'),
+            MenuFlag::Invisible,
+            move |_| q.send(Msg::SceneGoto(n)),
+        );
+    }
     add(&mut mb, "&Help/&About", Shortcut::None, Msg::About);
     main.fixed(&mb, 26);
 
@@ -4413,15 +4516,58 @@ fn build_ui(
                     draw::draw_rect_fill(fx + ox, fy + oy, pw, ph, Color::Black);
                 }
             }
+            // v1.4.0: an empty scene explains itself instead of showing bare black.
+            if o.empty && pw > 260 && ph > 120 {
+                draw::set_draw_color(Color::from_rgb(235, 238, 245));
+                draw::set_font(Font::HelveticaBold, 18);
+                draw::draw_text2(
+                    "This scene is empty",
+                    fx + ox,
+                    fy + oy + ph / 2 - 36,
+                    pw,
+                    28,
+                    Align::Center | Align::Inside,
+                );
+                draw::set_draw_color(Color::from_rgb(150, 156, 170));
+                draw::set_font(Font::Helvetica, 13);
+                draw::draw_text2(
+                    "Click  +  under Sources, or press Ctrl+Shift+N\nDisplay capture · Webcam · Media file · Image · Colour",
+                    fx + ox,
+                    fy + oy + ph / 2 - 4,
+                    pw,
+                    44,
+                    Align::Center | Align::Inside,
+                );
+            }
             if let Some((x, y, w, h)) = o.sel {
                 let sx = |v: i32| fx + ox + (v as f64 * pw as f64 / o.cw as f64).round() as i32;
                 let sy = |v: i32| fy + oy + (v as f64 * ph as f64 / o.ch as f64).round() as i32;
                 let (x0, y0, x1, y1) = (sx(x), sy(y), sx(x + w), sy(y + h));
                 draw::push_clip(fx, fy, fw, fh);
-                draw::set_draw_color(Color::from_rgb(255, 64, 64));
+                // v1.4.0: accent-blue outline with a white-ringed resize handle
+                // (red read as "error" and hid on red sources).
+                let accent = Color::from_rgb(70, 150, 255);
+                draw::set_draw_color(accent);
                 draw::set_line_style(draw::LineStyle::Solid, 2);
                 draw::draw_rect(x0, y0, (x1 - x0).max(2), (y1 - y0).max(2));
-                draw::draw_rect_fill(x1 - 5, y1 - 5, 10, 10, Color::from_rgb(255, 64, 64));
+                draw::draw_rect_fill(x1 - 6, y1 - 6, 12, 12, Color::White);
+                draw::draw_rect_fill(x1 - 4, y1 - 4, 8, 8, accent);
+                draw::set_line_style(draw::LineStyle::Solid, 0);
+                draw::pop_clip();
+            }
+            // v1.4.0: snap guides while dragging.
+            if o.guides != (None, None) {
+                draw::push_clip(fx + ox, fy + oy, pw, ph);
+                draw::set_draw_color(Color::from_rgb(255, 205, 70));
+                draw::set_line_style(draw::LineStyle::Dash, 1);
+                if let Some(gx) = o.guides.0 {
+                    let sx = fx + ox + (gx as f64 * pw as f64 / o.cw as f64).round() as i32;
+                    draw::draw_line(sx, fy + oy, sx, fy + oy + ph);
+                }
+                if let Some(gy) = o.guides.1 {
+                    let sy = fy + oy + (gy as f64 * ph as f64 / o.ch as f64).round() as i32;
+                    draw::draw_line(fx + ox, sy, fx + ox + pw, sy);
+                }
                 draw::set_line_style(draw::LineStyle::Solid, 0);
                 draw::pop_clip();
             }
@@ -4432,7 +4578,21 @@ fn build_ui(
         preview.handle(move |f, ev| {
             let (mx, my) = (app::event_x() - f.x(), app::event_y() - f.y());
             match ev {
+                Event::Focus | Event::Unfocus => true, // v1.4.0: take keys for nudging
+                Event::KeyDown => {
+                    let st = if app::is_event_shift() { 10 } else { 1 };
+                    let (dx, dy) = match app::event_key() {
+                        Key::Left => (-st, 0),
+                        Key::Right => (st, 0),
+                        Key::Up => (0, -st),
+                        Key::Down => (0, st),
+                        _ => return false,
+                    };
+                    q.send(Msg::Nudge(dx, dy));
+                    true
+                }
                 Event::Push if app::event_mouse_button() == app::MouseButton::Left => {
+                    let _ = f.take_focus();
                     q.send(Msg::PreviewPush(mx, my, app::is_event_shift()));
                     true
                 }
@@ -4460,10 +4620,11 @@ fn build_ui(
     let h1 = col_header("Scenes");
     c1.fixed(&h1, 20);
     let mut scenes = HoldBrowser::default();
+    scenes.set_tooltip("Click to switch scene · keys 1-9 jump straight to one");
     scenes.set_callback(q.cb(Msg::SceneSelect));
     let mut r1 = Flex::default().row();
     r1.set_pad(2);
-    small_btn("+", "Add scene").set_callback(q.cb(Msg::SceneAdd));
+    small_btn("+", "Add scene (Ctrl+N)").set_callback(q.cb(Msg::SceneAdd));
     small_btn("−", "Remove scene").set_callback(q.cb(Msg::SceneRemove));
     small_btn("Ren", "Rename scene").set_callback(q.cb(Msg::SceneRename));
     small_btn("@8>", "Move up").set_callback(q.cb(Msg::SceneUp));
@@ -4481,19 +4642,24 @@ fn build_ui(
     let mut sources = HoldBrowser::default();
     {
         let q = q.clone();
-        sources.set_callback(move |_| {
+        sources.set_callback(move |b| {
             q.send(Msg::SourceSelect);
-            if app::event_clicks() {
+            // v1.4.0: a click on the ●/○ at the row's left edge shows/hides it.
+            let on_dot = app::event() == Event::Released && app::event_x() - b.x() < 30;
+            if on_dot {
+                q.send(Msg::SourceToggle);
+            } else if app::event_clicks() {
                 q.send(Msg::SourceEdit);
             }
         });
+        sources.set_tooltip("Click ● to show/hide · double-click to edit · top row draws on top");
     }
     let mut r2 = Flex::default().row();
     r2.set_pad(2);
-    small_btn("+", "Add source").set_callback(q.cb(Msg::SourceAdd));
+    small_btn("+", "Add source (Ctrl+Shift+N)").set_callback(q.cb(Msg::SourceAdd));
     small_btn("−", "Remove source").set_callback(q.cb(Msg::SourceRemove));
     small_btn("Edit", "Edit source").set_callback(q.cb(Msg::SourceEdit));
-    small_btn("Eye", "Show/hide").set_callback(q.cb(Msg::SourceToggle));
+    small_btn("Show", "Show / hide the selected source").set_callback(q.cb(Msg::SourceToggle));
     small_btn("@8>", "Raise").set_callback(q.cb(Msg::SourceUp));
     small_btn("@2>", "Lower").set_callback(q.cb(Msg::SourceDown));
     r2.end();
@@ -4521,15 +4687,22 @@ fn build_ui(
     };
     let (px, py) = mk_row(&mut c3, "X", "Y");
     let (pw, ph) = mk_row(&mut c3, "W", "H");
-    let mut opac = HorValueSlider::default().with_label("Opacity %");
-    opac.set_align(Align::Bottom);
+    // v1.4.0: label beside the slider (it used to hang below it, detached).
+    let mut ro = Flex::default().row();
+    ro.set_pad(4);
+    let mut fo = Frame::default().with_label("Opacity");
+    fo.set_align(Align::Left | Align::Inside);
+    ro.fixed(&fo, 52);
+    let mut opac = HorValueSlider::default();
+    opac.set_tooltip("Opacity of the selected source, in percent");
     opac.set_range(0.0, 100.0);
     opac.set_step(1.0, 1);
     opac.set_value(100.0);
     opac.set_callback(q.cb(Msg::PropsOpacity));
-    c3.fixed(&opac, 22);
+    ro.end();
+    c3.fixed(&ro, 26);
     let sp = Frame::default();
-    c3.fixed(&sp, 16);
+    c3.fixed(&sp, 8);
     let mut r3 = Flex::default().row();
     r3.set_pad(2);
     small_btn("Apply", "Apply X/Y/W/H").set_callback(q.cb(Msg::PropsApply));
@@ -4549,16 +4722,26 @@ fn build_ui(
     c4.set_pad(6);
     let h4 = col_header("Controls");
     c4.fixed(&h4, 20);
-    let mut btn_stream = Button::default().with_label("Start Streaming");
+    // v1.4.0: the two primary actions are larger, bold, and carry their own
+    // state and timer (see update_buttons).
+    let mut btn_stream = Button::default().with_label("Go Live");
+    btn_stream.set_tooltip("Start / stop streaming to every enabled destination (Ctrl+L)");
+    btn_stream.set_label_font(Font::HelveticaBold);
+    btn_stream.set_label_size(14);
     btn_stream.set_callback(q.cb(Msg::ToggleStream));
-    c4.fixed(&btn_stream, 34);
-    let mut btn_rec = Button::default().with_label("Start Recording");
+    c4.fixed(&btn_stream, 42);
+    let mut btn_rec = Button::default().with_label("● Record");
+    btn_rec.set_tooltip("Start / stop recording to a file (Ctrl+R)");
+    btn_rec.set_label_font(Font::HelveticaBold);
+    btn_rec.set_label_size(14);
     btn_rec.set_callback(q.cb(Msg::ToggleRecord));
-    c4.fixed(&btn_rec, 34);
+    c4.fixed(&btn_rec, 42);
     let mut b_shot = Button::default().with_label("Screenshot");
+    b_shot.set_tooltip("Save the current canvas as a PNG (F12)");
     b_shot.set_callback(q.cb(Msg::Screenshot));
     c4.fixed(&b_shot, 28);
     let mut b_set = Button::default().with_label("Settings…");
+    b_set.set_tooltip("Canvas, encoder, folders, audio devices, theme (Ctrl+,)");
     b_set.set_callback(q.cb(Msg::Settings));
     c4.fixed(&b_set, 28);
     Frame::default();
@@ -4598,11 +4781,13 @@ fn build_ui(
                 return;
             }
             rows.push(m.master.clone());
-            let rh = ((h - 8) / rows.len() as i32).clamp(16, 30);
+            // v1.4.0: dB scale along the top, aligned with every bar.
+            draw_meter_scale(x + 4, y + 2, w - 8, 14);
+            let rh = ((h - 8 - 14) / rows.len() as i32).clamp(16, 30);
             for (i, r) in rows.iter().enumerate() {
                 draw_meter_row(
                     x + 4,
-                    y + 4 + i as i32 * rh,
+                    y + 18 + i as i32 * rh,
                     w - 8,
                     rh,
                     r,
@@ -4645,13 +4830,51 @@ fn build_ui(
     dock.end();
     main.fixed(&dock, 236);
 
+    // v1.4.0: output state is drawn as coloured badges (red REC, blue LIVE,
+    // amber warnings) so it reads at a glance, followed by muted stats.
+    let status_model: Rc<RefCell<StatusModel>> = Rc::default();
     let mut status = Frame::default();
-    status.set_frame(FrameType::FlatBox);
-    status.set_color(Pal::status_bg());
-    status.set_label_color(Color::from_rgb(220, 220, 220));
-    status.set_align(Align::Left | Align::Inside);
-    status.set_label_size(12);
-    main.fixed(&status, 22);
+    {
+        let model = status_model.clone();
+        status.draw(move |f| {
+            use draw::*;
+            let (x, y, w, h) = (f.x(), f.y(), f.w(), f.h());
+            draw_rect_fill(x, y, w, h, Pal::status_bg());
+            let m = model.borrow();
+            let mut cx = x + 8;
+            set_font(Font::HelveticaBold, 12);
+            for (t, kind) in &m.pills {
+                let tw = width(t) as i32 + 20;
+                let c = match kind {
+                    0 => Color::from_rgb(214, 56, 56),
+                    1 => Color::from_rgb(46, 120, 225),
+                    _ => Color::from_rgb(196, 138, 28),
+                };
+                draw_pill(cx, y + 3, tw, h - 6, c);
+                set_draw_color(Color::White);
+                draw_text2(
+                    &label_escape(t),
+                    cx,
+                    y + 3,
+                    tw,
+                    h - 6,
+                    Align::Center | Align::Inside,
+                );
+                cx += tw + 8;
+            }
+            set_font(Font::Helvetica, 12);
+            set_draw_color(Color::from_rgb(200, 204, 214));
+            draw_text2(
+                &label_escape(&m.text),
+                cx + 2,
+                y,
+                (x + w - cx - 6).max(0),
+                h,
+                Align::Left | Align::Inside,
+            );
+        });
+    }
+    main.fixed(&status, 24);
     main.end();
     win.end();
     win.resizable(&main);
@@ -4681,6 +4904,7 @@ fn build_ui(
         logbuf,
         logview,
         headers: vec![h1, h2, h3, h4, ha, h5],
+        status_model,
     }
 }
 
@@ -6049,7 +6273,12 @@ impl AppState {
             }
             _ => sel,
         };
-        lock(&self.ov).sel = sel;
+        let empty = self.scene().sources.is_empty();
+        {
+            let mut o = lock(&self.ov);
+            o.sel = sel;
+            o.empty = empty; // v1.4.0: drives the "scene is empty" hint
+        }
         self.ui.preview.redraw();
     }
 
@@ -6069,8 +6298,11 @@ impl AppState {
         b.clear();
         let mut line = 0;
         for (i, s) in srcs.iter().enumerate().rev() {
+            // v1.4.0: hidden sources are dimmed (@C8 = inactive colour) as well
+            // as hollow, so the list shows at a glance what is on screen.
             b.add(&format!(
-                "@.{} {}  [{}]",
+                "{}@.{} {}  [{}]",
+                if s.visible { "" } else { "@C8" },
                 if s.visible { "●" } else { "○" },
                 s.name,
                 s.kind.label()
@@ -6124,12 +6356,20 @@ impl AppState {
     fn update_buttons(&mut self) {
         let rec = self.rec.is_some();
         let live = self.stream.is_some() || self.stream_retry.is_some();
+        // v1.4.0: the button itself shows state and elapsed time.
+        let rec_lbl = match &self.rec {
+            Some(r) => format!("■ Stop Rec  {}", fmt_dur(r.started.elapsed())),
+            None => "● Record".to_string(),
+        };
+        let live_lbl = match (&self.stream, self.stream_retry) {
+            (Some(r), _) => format!("■ Stop Live  {}", fmt_dur(r.started.elapsed())),
+            (None, Some(_)) => "■ Cancel retry".to_string(),
+            _ => "Go Live".to_string(),
+        };
         let b = &mut self.ui.btn_rec;
-        b.set_label(if rec {
-            "Stop Recording"
-        } else {
-            "Start Recording"
-        });
+        if b.label() != rec_lbl {
+            b.set_label(&rec_lbl);
+        }
         b.set_color(if rec {
             Color::from_rgb(200, 50, 50)
         } else {
@@ -6137,11 +6377,9 @@ impl AppState {
         });
         b.set_label_color(if rec { Color::White } else { Color::Foreground });
         let b = &mut self.ui.btn_stream;
-        b.set_label(if live {
-            "Stop Streaming"
-        } else {
-            "Start Streaming"
-        });
+        if b.label() != live_lbl {
+            b.set_label(&live_lbl);
+        }
         b.set_color(if live {
             Color::from_rgb(50, 110, 200)
         } else {
@@ -6152,8 +6390,8 @@ impl AppState {
         } else {
             Color::Foreground
         });
-        self.ui.btn_rec.redraw();
-        self.ui.btn_stream.redraw();
+        // (set_label redraws on change; colours only change together with it,
+        // and a theme change redraws everything. No per-tick redraw needed.)
     }
     fn mark_dirty(&mut self) {
         self.dirty = true;
@@ -6533,26 +6771,32 @@ impl AppState {
             self.ui.logview.show_insert_position();
         }
 
-        // Status bar.
+        // Status bar (v1.4.0: output state as badges, stats as muted text).
+        let mut pills: Vec<(String, u8)> = vec![];
         let mut parts: Vec<String> = vec![];
         if let Some(r) = &self.rec {
-            parts.push(format!(
-                "● REC {}{}",
-                fmt_dur(r.started.elapsed()),
-                r.drop_note()
+            pills.push((
+                format!("● REC {}{}", fmt_dur(r.started.elapsed()), r.drop_note()),
+                0,
             ));
         }
         if let Some(r) = &self.stream {
-            parts.push(format!(
-                "● LIVE {} → {}{}",
-                fmt_dur(r.started.elapsed()),
-                r.health_summary(),
-                r.drop_note()
+            pills.push((
+                format!(
+                    "● LIVE {}  {}{}",
+                    fmt_dur(r.started.elapsed()),
+                    r.health_summary(),
+                    r.drop_note()
+                ),
+                1,
             ));
         } else if let Some((at, n)) = self.stream_retry {
-            parts.push(format!(
-                "LIVE reconnecting in {}s ({n}/{STREAM_MAX_RETRIES})",
-                at.saturating_duration_since(Instant::now()).as_secs()
+            pills.push((
+                format!(
+                    "LIVE reconnecting in {}s ({n}/{STREAM_MAX_RETRIES})",
+                    at.saturating_duration_since(Instant::now()).as_secs()
+                ),
+                2,
             ));
         }
         if let Some(c) = &self.comp {
@@ -6566,15 +6810,29 @@ impl AppState {
                 "compose {:.1} ms",
                 c.sh.compose_us.load(Relaxed) as f64 / 1000.0
             ));
-            parts.push(format!("lagged {}", c.sh.late.load(Relaxed)));
+            let late = c.sh.late.load(Relaxed);
+            if late > 0 {
+                parts.push(format!("lagged {late}"));
+            }
         }
         parts.push(format!("scene: {}", self.scene().name));
         if !self.ff.ok {
-            parts.push("ffmpeg NOT FOUND — see Settings".into());
+            pills.push(("ffmpeg NOT FOUND — see Settings".into(), 2));
         }
-        self.ui
-            .status
-            .set_label(&label_escape(&format!("  {}", parts.join("   |   "))));
+        if pills.is_empty() {
+            parts.insert(0, "Ready".into());
+        }
+        {
+            let mut m = self.ui.status_model.borrow_mut();
+            let text = parts.join("   |   ");
+            if m.pills != pills || m.text != text {
+                m.pills = pills;
+                m.text = text;
+                drop(m);
+                self.ui.status.redraw();
+            }
+        }
+        self.update_buttons(); // timers on the Record / Go Live buttons
 
         // Selected source status.
         let st = self.sel_index().map(|i| {
@@ -7108,6 +7366,10 @@ impl AppState {
                 let Some((cx, cy)) = self.canvas_xy(mx, my) else {
                     return;
                 };
+                let (cw, ch) = (
+                    self.prof.settings.canvas_w as i32,
+                    self.prof.settings.canvas_h as i32,
+                );
                 let Some(d) = &mut self.drag else { return };
                 let (dx, dy) = (cx - d.start.0, cy - d.start.1);
                 d.moved = true;
@@ -7123,13 +7385,50 @@ impl AppState {
                     lock(&self.ov).sel = Some((x, y, w, h));
                     self.ui.preview.redraw();
                 } else {
-                    s.x = (orig.0 + dx).clamp(-(MAX_W as i32), MAX_W as i32);
-                    s.y = (orig.1 + dy).clamp(-(MAX_H as i32), MAX_H as i32);
+                    let (mut nx, mut ny) = (orig.0 + dx, orig.1 + dy);
+                    let mut guides = (None, None);
+                    // v1.4.0: snap to canvas edges/centre; hold Alt for free movement.
+                    if !app::is_event_alt() {
+                        let (sx, gx) = snap_axis(nx, s.w as i32, cw, 10);
+                        let (sy, gy) = snap_axis(ny, s.h as i32, ch, 10);
+                        (nx, ny, guides) = (sx, sy, (gx, gy));
+                    }
+                    s.x = nx.clamp(-(MAX_W as i32), MAX_W as i32);
+                    s.y = ny.clamp(-(MAX_H as i32), MAX_H as i32);
+                    lock(&self.ov).guides = guides;
                     // Move keeps the source signature: no capture restart.
                     self.publish_layers();
                 }
             }
+            Msg::SceneGoto(n) => {
+                if n >= 1 && n <= self.prof.scenes.len() && n - 1 != self.prof.current {
+                    self.prof.current = n - 1;
+                    self.sel = None;
+                    self.apply_scene();
+                    self.refresh_scenes();
+                    self.refresh_sources();
+                    self.mark_dirty();
+                }
+            }
+            Msg::Nudge(dx, dy) => {
+                let Some(i) = self.sel_index() else { return };
+                let s = &mut self.scene_mut().sources[i];
+                s.x = (s.x + dx).clamp(-(MAX_W as i32), MAX_W as i32);
+                s.y = (s.y + dy).clamp(-(MAX_H as i32), MAX_H as i32);
+                // Position only: the capture keeps running (same as a drag).
+                self.publish_layers();
+                self.load_props();
+                self.mark_dirty();
+            }
             Msg::PreviewRelease => {
+                {
+                    let mut o = lock(&self.ov);
+                    if o.guides != (None, None) {
+                        o.guides = (None, None); // v1.4.0: hide snap guides
+                        drop(o);
+                        self.ui.preview.redraw();
+                    }
+                }
                 if let Some(d) = self.drag.take()
                     && d.moved
                 {
@@ -7181,6 +7480,11 @@ impl AppState {
     }
 
     fn shutdown(&mut self) {
+        // v1.4.0: remember the window size for the next start.
+        if self.ui.win.w() >= 900 && self.ui.win.h() >= 600 {
+            self.prof.settings.win_w = self.ui.win.w() as u32;
+            self.prof.settings.win_h = self.ui.win.h() as u32;
+        }
         self.ui.win.set_label(&format!("{APP_NAME} — finalising…"));
         app::flush();
         self.stop_record();
@@ -7307,7 +7611,8 @@ fn main() {
             if dark { "dark" } else { "light" }
         ));
     }
-    let mut ui = build_ui(&q, pv.clone(), ov.clone(), meters.clone());
+    let win_size = (prof.settings.win_w, prof.settings.win_h);
+    let mut ui = build_ui(&q, pv.clone(), ov.clone(), meters.clone(), win_size);
     ui.win.show();
 
     let ff = detect_ffmpeg(&prof.settings.ffmpeg_path);
@@ -7701,6 +8006,35 @@ mod tests {
             r.q.iter().copied().collect::<Vec<_>>(),
             [0.0, 0.0, -4.0, 0.25]
         );
+    }
+
+    #[test]
+    fn v140_ux() {
+        // Snap: edge, far edge and centre each pull within the threshold.
+        assert_eq!(snap_axis(7, 100, 1920, 10), (0, Some(0)));
+        assert_eq!(snap_axis(1815, 100, 1920, 10), (1820, Some(1920)));
+        assert_eq!(snap_axis(910, 100, 1920, 10), (910, Some(960)));
+        assert_eq!(snap_axis(400, 100, 1920, 10), (400, None)); // nothing near
+        assert_eq!(snap_axis(-8, 100, 1920, 10), (0, Some(0))); // partly off-canvas
+        // The nearest candidate wins, and degenerate sizes do not panic.
+        assert!(snap_axis(3, 0, 10, 10).1.is_some());
+        assert_eq!(snap_axis(i32::MAX / 2, 1, 1920, 10), (i32::MAX / 2, None));
+        // Window size is restored but never to an unusable value.
+        let mut p = Profile {
+            format: 1,
+            settings: Settings::default(),
+            scenes: vec![],
+            current: 0,
+        };
+        p.settings.win_w = 5;
+        p.settings.win_h = 999_999;
+        sanitize(&mut p);
+        assert_eq!((p.settings.win_w, p.settings.win_h), (900, 4320));
+        // Older profiles (no window size) open at the default size.
+        let mut j = serde_json::to_value(Settings::default()).unwrap();
+        j.as_object_mut().unwrap().remove("win_w");
+        let old: Settings = serde_json::from_value(j).unwrap();
+        assert_eq!((old.win_w, old.win_h), (1280, 820));
     }
 
     #[test]

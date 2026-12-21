@@ -1,8 +1,8 @@
-# LiteCast Studio v1.3.4 — User & Developer Guide
+# LiteCast Studio v1.4.0 — User & Developer Guide
 
 [![CI](https://github.com/evalrjcom/litecast/actions/workflows/ci.yml/badge.svg)](https://github.com/evalrjcom/litecast/actions/workflows/ci.yml)
 
-`litecast_v1.3.4` is a lightweight, OBS-style screen recorder and live streamer written in Rust with an FLTK interface. It ships as one source file (`src/main.rs`) with three crate dependencies (`fltk`, `serde`, `serde_json`), plus `wasapi` and `windows-sys` on Windows only and `libc` on Linux/macOS (local-time log stamps). It drives **ffmpeg** as an external worker for capture and encoding.
+`litecast_v1.4.0` is a lightweight, OBS-style screen recorder and live streamer written in Rust with an FLTK interface. It ships as one source file (`src/main.rs`) with three crate dependencies (`fltk`, `serde`, `serde_json`), plus `wasapi` and `windows-sys` on Windows only and `libc` on Linux/macOS (local-time log stamps). It drives **ffmpeg** as an external worker for capture and encoding.
 
 ---
 
@@ -86,12 +86,24 @@ litecast [--profile FILE] [--record SECONDS] [--stream SECONDS] [--version] [--h
 6. **Screenshot** (F12) saves a PNG of the composed canvas to the recording folder.
 7. Profiles auto-save every 15 s when changed, and on exit. Ctrl+S saves now; File → Save As / Load handle other files.
 
+### The window at a glance (1.4.0)
+- **Status bar:** a red **● REC** badge and a blue **● LIVE** badge (each with its timer) appear while those are running; an amber badge means reconnecting or a problem. When idle it says *Ready*.
+- **Record / Go Live buttons:** the same state and timer are on the buttons, which turn red/blue while active (**■ Stop Rec 00:12:34**, **■ Stop Live 00:05:10**).
+- **Sources list:** click the **●** to show/hide a source; hidden ones show **○** and are dimmed. Double-click edits. The top row draws on top.
+- **Preview:** drag to move; drag the white-ringed handle (or hold Shift) to resize. Moving **snaps** to the canvas edges and centre with a yellow guide; hold **Alt** to move freely. Click the preview, then use the arrow keys to nudge.
+- **Empty scene:** the preview tells you how to add your first source.
+- **Meters:** a −60…0 dB scale runs above the bars; the blue line is the auto-level target.
+- The main window **remembers its size**.
+
 ### Keyboard shortcuts
 | Key | Action |
 |---|---|
 | Ctrl+R | Toggle recording |
 | Ctrl+L | Toggle streaming |
 | F12 | Screenshot |
+| 1 – 9 | Switch to scene 1–9 (not while typing in a field) |
+| Ctrl+N / Ctrl+Shift+N | Add scene / Add source |
+| Arrow keys (preview focused) | Nudge the selected source 1 px; hold Shift for 10 px |
 | Ctrl+, | Settings |
 | Ctrl+D | Stream destinations |
 | Ctrl+M | Audio Mixer (compressor, gate, levels, ducking) |
@@ -203,7 +215,7 @@ Audio:  mic (WASAPI / ffmpeg helper) ─▶ ring ─▶ HPF ─▶ gate ─▶ c
 
 ### Tests
 ```bash
-DISPLAY=:0 cargo test --release   # 17 unit tests: blending, clipping, sanitising, args, redaction, destinations, migration, pre-flight, audio transport (incl. L/R alignment, NaN guard), DSP (HPF, gate, compressor, auto-level balance, ducking, limiter), v1.3.1 hardening, v1.3.2 efficiency (chunk reuse, drop reporting), v1.3.3 theme (whitelist, old-profile default, theme resolution), v1.3.4 audit (protocol-injection guard, scene pixel budget, URL masking, unique names, non-blocking panic log)
+DISPLAY=:0 cargo test --release   # 18 unit tests: blending, clipping, sanitising, args, redaction, destinations, migration, pre-flight, audio transport (incl. L/R alignment, NaN guard), DSP (HPF, gate, compressor, auto-level balance, ducking, limiter), v1.3.1 hardening, v1.3.2 efficiency (chunk reuse, drop reporting), v1.3.3 theme (whitelist, old-profile default, theme resolution), v1.3.4 audit (protocol-injection guard, scene pixel budget, URL masking, unique names, non-blocking panic log), v1.4.0 UX (drag snapping, window-size restore)
 ```
 (One test builds a default profile, which queries monitor geometry, so it needs an X display; Xvfb works.)
 
@@ -215,7 +227,7 @@ End-to-end audio check (test-only `lavfi` backend, enabled by `LITECAST_TEST_AUD
 - **Windows** (latest): clippy and release build, which compiles the WASAPI and named-pipe code.
 - Artifacts are `litecast_v<ver>-linux-x86_64.tar.gz` and `litecast_v<ver>-windows-x86_64.zip`, each with a SHA-256 file. Download them from the run page.
 - **Release**: bump `version` in `Cargo.toml` and the version in this README's title, commit, then
-  `git tag v1.3.4 && git push origin refs/tags/v1.3.4`. The tag must match `Cargo.toml`, otherwise CI fails, and the binaries are attached to a GitHub release automatically.
+  `git tag v1.4.0 && git push origin refs/tags/v1.4.0`. The tag must match `Cargo.toml`, otherwise CI fails, and the binaries are attached to a GitHub release automatically.
 
 ### Security model
 - Every child process is spawned with an argv list; no shell is ever invoked.
@@ -238,6 +250,7 @@ Scene transitions (cut only), text sources, filters (chroma key, crop, colour co
 ---
 
 ## 7. Changelog
+- **1.4.0**: **UX release** (see *The window at a glance*). Status badges with timers, state-aware Record/Go Live buttons, clickable visibility dots, drag-snap with guides, arrow-key nudge, scene hotkeys 1–9, Ctrl+N / Ctrl+Shift+N, empty-scene hint, dB scale on the meters, an accent-blue selection with a clearer handle (red read as an error and vanished on red sources), the opacity label beside its slider, more tooltips, and the window size is remembered. The status bar now shows `lagged N` only when frames were actually late.
 - **1.3.4**: audit release.
   - **Security:** a local Media/Image path that contained `://` (for example `concat:/etc/hosts|http://x/y`) skipped the `file:` prefix, so ffmpeg could treat it as a protocol and read arbitrary local files into the video. Only a leading network scheme (`http`, `https`, `rtmp(s)`, `rtsp(s)`, `srt`, `udp`, `tcp`, `rtp`, `mms*`, `ftp`, `sftp`) is now passed through.
   - **Robustness:** each scene has a source-pixel budget (about four 8K frames, ~0.5 GB). Before, a profile with 64 8K sources demanded ~8.5 GB of frame buffers; oversize sources are now shrunk (aspect kept) instead of exhausting memory. Normal scenes are unaffected.
