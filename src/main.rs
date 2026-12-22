@@ -556,6 +556,9 @@ fn hotkey_conflicts(v: &[Hotkey]) -> Vec<(String, String)> {
     out
 }
 
+/// (action, display name for errors, modifier bits, virtual key).
+type HotBind = (HotAction, String, u32, u32);
+
 /// Events from the global-hotkey thread; drained on the UI thread.
 static HOT_Q: Mutex<VecDeque<HotAction>> = Mutex::new(VecDeque::new());
 /// Registration failures (e.g. combo already owned by another program).
@@ -569,13 +572,13 @@ mod hotkey_win {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_HOTKEY};
 
-    static PENDING: Mutex<Option<Vec<(HotAction, String, u32, u32)>>> = Mutex::new(None);
+    static PENDING: Mutex<Option<Vec<HotBind>>> = Mutex::new(None);
     static STARTED: AtomicBool = AtomicBool::new(false);
 
     /// Replace the registered set. A single worker thread owns the
     /// registrations (they are bound to the registering thread's queue) and
     /// polls every 20 ms: simple, race-free, ~0 CPU.
-    pub fn apply(binds: Vec<(HotAction, String, u32, u32)>) {
+    pub fn apply(binds: Vec<HotBind>) {
         *lock(&PENDING) = Some(binds);
         if STARTED.swap(true, Relaxed) {
             return;
@@ -629,7 +632,7 @@ mod hotkey_win {
 /// (Re)register the configured global hotkeys. Windows only; elsewhere the
 /// request is logged once by the caller.
 fn hotkeys_apply(s: &Settings) {
-    let binds: Vec<(HotAction, String, u32, u32)> = if s.hotkeys_on {
+    let binds: Vec<HotBind> = if s.hotkeys_on {
         s.hotkeys
             .iter()
             .filter_map(|h| {
@@ -1401,6 +1404,7 @@ fn valid_x11_window_id(s: &str) -> bool {
 
 /// Parse `xwininfo -root -tree` into (window id, "Title  [WxH]") pairs.
 /// Skips unnamed, tiny (<64 px) and duplicate windows. Pure, unit-tested.
+#[cfg_attr(windows, allow(dead_code))] // Windows lists windows via EnumWindows
 fn parse_xwininfo_tree(text: &str) -> DevList {
     let mut out: DevList = vec![];
     for l in text.lines() {
@@ -1438,6 +1442,7 @@ fn parse_xwininfo_tree(text: &str) -> DevList {
 }
 
 /// Width/height from `xwininfo -id` output. Pure, unit-tested.
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_xwininfo_size(text: &str) -> Option<(u32, u32)> {
     let get = |k: &str| -> Option<u32> {
         text.lines()
