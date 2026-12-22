@@ -1,5 +1,5 @@
 // =============================================================================
-//  litecast_v1.5.0 — LiteCast Studio
+//  litecast_v1.5.1 — LiteCast Studio
 //  A lightweight OBS-style recorder / live streamer in Rust + FLTK.
 //
 //  Architecture (one process, ffmpeg used as an external worker binary):
@@ -25,6 +25,13 @@
 //  Runtime: ffmpeg >= 4.4 on PATH (or set in Settings).
 //
 //  Changelog
+//   1.5.1  Audit release. Stalled streams no longer show their last healthy
+//          bitrate; default scene hotkeys no longer collide with Intel's
+//          Ctrl+Alt+Arrow screen rotation (1.5.0 defaults migrate); hotkey
+//          presses made while a dialog was open no longer fire late; loading
+//          a profile re-registers its hotkeys; wizard checks "busy" first and
+//          bounds its capture area; window list is capped; Stream Health text
+//          follows the theme.
 //   1.5.0  Streamer release. Stream Health window (Ctrl+H): live bitrate
 //          (measured on a local byte-meter output), frame rate, encode speed,
 //          dropped/duplicated frames, audio loss and per-destination link
@@ -422,8 +429,9 @@ fn default_hotkey(id: &str) -> &'static str {
     match id {
         "record" => "Ctrl+Alt+R",
         "stream" => "Ctrl+Alt+L",
-        "next_scene" => "Ctrl+Alt+Right",
-        "prev_scene" => "Ctrl+Alt+Left",
+        // v1.5.1: not Ctrl+Alt+Arrows: Intel graphics drivers use those to rotate the display.
+        "next_scene" => "Ctrl+Alt+PageDown",
+        "prev_scene" => "Ctrl+Alt+PageUp",
         "screenshot" => "Ctrl+Alt+S",
         "scene1" => "Ctrl+Alt+1",
         "scene2" => "Ctrl+Alt+2",
@@ -456,7 +464,13 @@ fn sanitize_hotkeys(v: &mut Vec<Hotkey>) {
     for id in HOT_IDS {
         let keys = match old.iter().find(|h| h.action == id) {
             Some(h) => {
-                let k = truncate_chars(h.keys.trim(), 40);
+                let mut k = truncate_chars(h.keys.trim(), 40);
+                // v1.5.1 migration: replace the 1.5.0 arrow-key defaults.
+                if (id == "next_scene" && k.eq_ignore_ascii_case("Ctrl+Alt+Right"))
+                    || (id == "prev_scene" && k.eq_ignore_ascii_case("Ctrl+Alt+Left"))
+                {
+                    k = default_hotkey(id).to_string();
+                }
                 if k.is_empty() || parse_hotkey(&k).is_ok() {
                     k
                 } else {
@@ -560,7 +574,10 @@ fn hotkey_conflicts(v: &[Hotkey]) -> Vec<(String, String)> {
 type HotBind = (HotAction, String, u32, u32);
 
 /// Events from the global-hotkey thread; drained on the UI thread.
-static HOT_Q: Mutex<VecDeque<HotAction>> = Mutex::new(VecDeque::new());
+static HOT_Q: Mutex<VecDeque<(HotAction, Instant)>> = Mutex::new(VecDeque::new());
+/// Hotkey presses older than this when the UI loop finally sees them (it was
+/// busy in a modal dialog) are discarded instead of firing late.
+const HOT_MAX_AGE: Duration = Duration::from_millis(1500);
 /// Registration failures (e.g. combo already owned by another program).
 static HOT_ERR: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -614,7 +631,7 @@ mod hotkey_win {
                     {
                         let mut q = lock(&HOT_Q);
                         if q.len() < 64 {
-                            q.push_back(*act);
+                            q.push_back((*act, Instant::now()));
                         }
                         drop(q);
                         app::awake();
@@ -1430,6 +1447,9 @@ fn parse_xwininfo_tree(text: &str) -> DevList {
         }) else {
             continue;
         };
+        if out.len() >= 200 {
+            break; // a UI list, not an inventory: bound it
+        }
         if title.trim().is_empty() || w < 64 || h < 64 || out.iter().any(|o| o.0 == id) {
             continue;
         }
@@ -1660,6 +1680,7 @@ fn spawn_meter(mut out: std::process::ChildStdout, stats: Arc<Mutex<StreamStats>
                     win_bytes += n as u64;
                     let mut st = lock(&stats);
                     st.total_bytes = st.total_bytes.saturating_add(n as u64);
+                    st.meter_at = Some(Instant::now());
                     if t0.elapsed() >= Duration::from_secs(1) {
                         st.kbps = rate_kbps(win_bytes, t0.elapsed());
                         (win_bytes, t0) = (0, Instant::now());
@@ -1715,6 +1736,19 @@ struct StreamStats {
     total_bytes: u64,
     /// Instant of the last `progress=` marker (encoder alive and reporting).
     updated: Option<Instant>,
+    /// v1.5.1: when the meter last saw bytes. A stalled link must not keep
+    /// showing its last healthy bitrate.
+    meter_at: Option<Instant>,
+}
+
+impl StreamStats {
+    /// Bitrate, or 0 when no bytes arrived for 3 s (stalled / not flowing yet).
+    fn live_kbps(&self) -> f64 {
+        match self.meter_at {
+            Some(t) if t.elapsed() < Duration::from_secs(3) => self.kbps,
+            _ => 0.0,
+        }
+    }
 }
 
 /// Parse one `key=value` line of `-progress` output. Returns true when the
@@ -4564,7 +4598,8 @@ impl OutputSession {
         o += &format!("Uptime        {}\n\n", fmt_dur(self.started.elapsed()));
         o += &format!(
             "Bitrate       {:.0} kbps muxed  (target {} kbps video)\n",
-            st.kbps, target_kbps
+            st.live_kbps(),
+            target_kbps
         );
         o += &format!(
             "Frame rate    {:.1} fps   encode speed {:.2}x\n",
@@ -4606,7 +4641,7 @@ impl OutputSession {
 
     /// Short status-bar text, e.g. "2480 kbps".
     fn kbps_note(&self) -> String {
-        let k = lock(&self.stats).kbps;
+        let k = lock(&self.stats).live_kbps();
         if k > 0.0 {
             format!("  {:.0} kbps", k)
         } else {
@@ -6392,6 +6427,10 @@ fn wizard_apply(prof: &mut Profile, c: &WizardChoices) -> Result<(), String> {
     if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
         return Err("Capture area must be between 1 and 16384 pixels.".into());
     }
+    // Same bounds the Display source dialog enforces for the origin.
+    if !(-32768..=32767).contains(&x) || !(-32768..=32767).contains(&y) {
+        return Err("Capture area origin is out of range.".into());
+    }
     let dest = if c.service.is_empty() {
         None
     } else {
@@ -7559,7 +7598,7 @@ struct AppState {
     /// Latest VU snapshot from the mixer, drawn by the meter widget.
     meters: Arc<Mutex<Meters>>,
     /// v1.5.0: lazily built Stream Health window (non-modal) and its text.
-    health_win: Option<(Window, TextBuffer)>,
+    health_win: Option<(Window, TextBuffer, TextDisplay)>,
 }
 
 impl AppState {
@@ -7761,6 +7800,10 @@ impl AppState {
             h.set_label_color(Pal::header());
         }
         self.ui.logview.set_text_color(Pal::log_text());
+        if let Some((_, _, td)) = self.health_win.as_mut() {
+            td.set_text_color(Pal::log_text()); // v1.5.1: follow Light/Dark switches
+            td.redraw();
+        }
         self.ui.status.set_color(Pal::status_bg());
         self.update_buttons();
         app::redraw();
@@ -8015,9 +8058,9 @@ impl AppState {
             td.wrap_mode(fltk::text::WrapMode::AtBounds, 0);
             win.end();
             win.resizable(&td);
-            self.health_win = Some((win, buf));
+            self.health_win = Some((win, buf, td));
         }
-        if let Some((w, _)) = self.health_win.as_mut() {
+        if let Some((w, _, _)) = self.health_win.as_mut() {
             w.show();
         }
         self.refresh_health();
@@ -8032,7 +8075,7 @@ impl AppState {
             }
             None => "Not streaming.\nStart a stream (Ctrl+L) to see live bitrate, dropped frames\nand per-destination link state here.\n".to_string(),
         };
-        if let Some((w, buf)) = self.health_win.as_mut()
+        if let Some((w, buf, _)) = self.health_win.as_mut()
             && w.shown()
             && buf.text() != text
         {
@@ -8782,6 +8825,7 @@ impl AppState {
                         }
                         self.start_pipeline();
                         self.apply_ui_theme(); // v1.3.3
+                        self.apply_hotkeys(false); // v1.5.1: the loaded profile's bindings
                         self.refresh_scenes();
                         self.refresh_sources();
                         self.log
@@ -8794,15 +8838,16 @@ impl AppState {
                 self.show_health();
             }
             Msg::Wizard => {
-                let Some(c) = wizard_dialog(&self.prof.settings, &self.ff) else {
-                    return;
-                };
+                // v1.5.1: refuse before the user fills in three pages for nothing.
                 if self.outputs_active() {
                     dialog::alert_default(
                         "Stop recording/streaming before running the setup wizard.",
                     );
                     return;
                 }
+                let Some(c) = wizard_dialog(&self.prof.settings, &self.ff) else {
+                    return;
+                };
                 let mut np = self.prof.clone();
                 if let Err(e) = wizard_apply(&mut np, &c) {
                     dialog::alert_default(&e);
@@ -9227,7 +9272,8 @@ fn main() {
         loop {
             let a = lock(&HOT_Q).pop_front();
             match a {
-                Some(a) => q.send(Msg::Hot(a)),
+                Some((a, t)) if t.elapsed() <= HOT_MAX_AGE => q.send(Msg::Hot(a)),
+                Some(_) => {} // stale: pressed while a dialog was open
                 None => break,
             }
         }
@@ -9586,6 +9632,16 @@ mod tests {
             &mut st
         ));
         assert!(!parse_progress_line("no equals sign here", &mut st));
+        // A stalled link stops showing its last healthy bitrate.
+        let mut m = StreamStats {
+            kbps: 4000.0,
+            ..Default::default()
+        };
+        assert_eq!(m.live_kbps(), 0.0); // meter never fired
+        m.meter_at = Some(Instant::now());
+        assert_eq!(m.live_kbps(), 4000.0);
+        m.meter_at = Instant::now().checked_sub(Duration::from_secs(5));
+        assert_eq!(m.live_kbps(), 0.0);
         // Verdicts, worst first.
         let ok = StreamStats {
             speed: 1.0,
@@ -9688,8 +9744,19 @@ mod tests {
         assert!(old.hotkeys_on);
         assert_eq!(old.hotkeys, default_hotkeys());
         // The event queue is bounded plain data (no FLTK needed).
-        lock(&HOT_Q).push_back(HotAction::NextScene);
-        assert_eq!(lock(&HOT_Q).pop_front(), Some(HotAction::NextScene));
+        lock(&HOT_Q).push_back((HotAction::NextScene, Instant::now()));
+        assert_eq!(
+            lock(&HOT_Q).pop_front().map(|e| e.0),
+            Some(HotAction::NextScene)
+        );
+        assert_eq!(default_hotkey("next_scene"), "Ctrl+Alt+PageDown");
+        // 1.5.0 profiles saved the arrow defaults: migrate, but keep custom keys.
+        let mut old = default_hotkeys();
+        old[2].keys = "Ctrl+Alt+Right".into();
+        old[3].keys = "Ctrl+Shift+F9".into();
+        sanitize_hotkeys(&mut old);
+        assert_eq!(old[2].keys, "Ctrl+Alt+PageDown");
+        assert_eq!(old[3].keys, "Ctrl+Shift+F9");
     }
 
     #[test]
@@ -9880,6 +9947,16 @@ xwininfo: Window id: 0x3a1 (the root window) (has no name)
             ..prof.clone()
         };
         assert!(wizard_apply(&mut empty, &c).is_err());
+        assert!(
+            wizard_apply(
+                &mut prof,
+                &WizardChoices {
+                    rect: (40000, 0, 100, 100),
+                    ..c.clone()
+                }
+            )
+            .is_err()
+        );
     }
 
     #[test]

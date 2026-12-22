@@ -1,8 +1,8 @@
-# LiteCast Studio v1.5.0 — User & Developer Guide
+# LiteCast Studio v1.5.1 — User & Developer Guide
 
 [![CI](https://github.com/evalrjcom/litecast/actions/workflows/ci.yml/badge.svg)](https://github.com/evalrjcom/litecast/actions/workflows/ci.yml)
 
-`litecast_v1.5.0` is a lightweight, OBS-style screen recorder and live streamer written in Rust with an FLTK interface. It ships as one source file (`src/main.rs`) with three crate dependencies (`fltk`, `serde`, `serde_json`), plus `wasapi` and `windows-sys` on Windows only and `libc` on Linux/macOS (local-time log stamps). It drives **ffmpeg** as an external worker for capture and encoding.
+`litecast_v1.5.1` is a lightweight, OBS-style screen recorder and live streamer written in Rust with an FLTK interface. It ships as one source file (`src/main.rs`) with three crate dependencies (`fltk`, `serde`, `serde_json`), plus `wasapi` and `windows-sys` on Windows only and `libc` on Linux/macOS (local-time log stamps). It drives **ffmpeg** as an external worker for capture and encoding.
 
 ---
 
@@ -93,7 +93,7 @@ litecast [--profile FILE] [--record SECONDS] [--stream SECONDS] [--version] [--h
 ### Stream health, hotkeys, wizard & window capture (1.5.0)
 - **Stream Health (Ctrl+H, Controls → Stream Health…)** is a small live window while streaming: status verdict (*Healthy / destinations reconnecting / encoder too slow / audio dropped*), bitrate, frame rate, encode speed (below 1.00x means the encoder cannot keep up), dropped and duplicated frames, audio lost, and one row per destination with `✓ connected` or `⟳ reconnecting` plus how many times it reconnected. The LIVE badge in the status bar also shows the current kbps.
   - *How the bitrate is measured:* ffmpeg's `tee` muxer reports no throughput, so LiteCast adds one extra MPEG-TS output on stdout and counts its bytes locally (about 8 % above the FLV payload sent to each platform). ffmpeg's `-progress` stream supplies fps, speed and drop counters. Per-destination *throughput* is not available; per-destination *link state* is.
-- **Global hotkeys (Controls → Global Hotkeys…)**, Windows only. Defaults: `Ctrl+Alt+R` record, `Ctrl+Alt+L` go live, `Ctrl+Alt+→/←` next/previous scene, `Ctrl+Alt+S` screenshot, `Ctrl+Alt+1…9` scene 1–9. Every binding needs at least one modifier (Ctrl, Alt, Shift, Win) so a plain key can never be hijacked; the dialog rejects typos and duplicate combinations. If another program already owns a combination, the log says `[hotkeys] could not register …`. On Linux and macOS the bindings are saved but not active (use the menu shortcuts); there is no portable global-hotkey API for X11/Wayland without extra dependencies.
+- **Global hotkeys (Controls → Global Hotkeys…)**, Windows only. Defaults: `Ctrl+Alt+R` record, `Ctrl+Alt+L` go live, `Ctrl+Alt+PageDown/PageUp` next/previous scene (1.5.0 used the arrow keys, which Intel graphics drivers reserve for screen rotation; profiles still on the old defaults are migrated automatically, custom bindings are kept), `Ctrl+Alt+S` screenshot, `Ctrl+Alt+1…9` scene 1–9. Every binding needs at least one modifier (Ctrl, Alt, Shift, Win) so a plain key can never be hijacked; the dialog rejects typos and duplicate combinations. If another program already owns a combination, the log says `[hotkeys] could not register …`. On Linux and macOS the bindings are saved but not active (use the menu shortcuts); there is no portable global-hotkey API for X11/Wayland without extra dependencies.
 - **Setup wizard**: *1 Screen* (pick a screen, all screens, or drag a custom area), *2 Audio* (microphone and desktop device, from the same list as Settings), *3 Go live* (Kick, Rumble, Twitch, YouTube, Custom, or *Skip — record only*; the URL fills in, paste the key). The destination is validated exactly like the Destinations dialog before it is saved. Running it again updates the first Display source, the audio devices and that service's destination, and leaves everything else alone.
 
 ### The window at a glance (1.4.0)
@@ -229,7 +229,7 @@ Audio:  mic (WASAPI / ffmpeg helper) ─▶ ring ─▶ HPF ─▶ gate ─▶ c
 
 ### Tests
 ```bash
-DISPLAY=:0 cargo test --release   # 22 unit tests: blending, clipping, sanitising, args, redaction, destinations, migration, pre-flight, audio transport (incl. L/R alignment, NaN guard), DSP (HPF, gate, compressor, auto-level balance, ducking, limiter), v1.3.1 hardening, v1.3.2 efficiency (chunk reuse, drop reporting), v1.3.3 theme (whitelist, old-profile default, theme resolution), v1.3.4 audit (protocol-injection guard, scene pixel budget, URL masking, unique names, non-blocking panic log), v1.4.0 UX (drag snapping, window-size restore), v1.5.0 (progress parsing and health verdicts, hotkey parser/conflicts/sanitiser, X11 window list and id validation, window capture args, drag geometry, wizard apply)
+DISPLAY=:0 cargo test --release   # 22 unit tests: blending, clipping, sanitising, args, redaction, destinations, migration, pre-flight, audio transport (incl. L/R alignment, NaN guard), DSP (HPF, gate, compressor, auto-level balance, ducking, limiter), v1.3.1 hardening, v1.3.2 efficiency (chunk reuse, drop reporting), v1.3.3 theme (whitelist, old-profile default, theme resolution), v1.3.4 audit (protocol-injection guard, scene pixel budget, URL masking, unique names, non-blocking panic log), v1.4.0 UX (drag snapping, window-size restore), v1.5.0/1.5.1 (progress parsing and health verdicts, hotkey parser/conflicts/sanitiser, X11 window list and id validation, window capture args, drag geometry, wizard apply, stalled-bitrate display, hotkey default migration, stale-hotkey age limit, wizard area bounds)
 ```
 (One test builds a default profile, which queries monitor geometry, so it needs an X display; Xvfb works.)
 
@@ -241,7 +241,7 @@ End-to-end audio check (test-only `lavfi` backend, enabled by `LITECAST_TEST_AUD
 - **Windows** (latest): clippy and release build, which compiles the WASAPI and named-pipe code.
 - Artifacts are `litecast_v<ver>-linux-x86_64.tar.gz` and `litecast_v<ver>-windows-x86_64.zip`, each with a SHA-256 file. Download them from the run page.
 - **Release**: bump `version` in `Cargo.toml` and the version in this README's title, commit, then
-  `git tag v1.5.0 && git push origin refs/tags/v1.5.0`. The tag must match `Cargo.toml`, otherwise CI fails, and the binaries are attached to a GitHub release automatically.
+  `git tag v1.5.1 && git push origin refs/tags/v1.5.1`. The tag must match `Cargo.toml`, otherwise CI fails, and the binaries are attached to a GitHub release automatically.
 
 ### Security model
 - Every child process is spawned with an argv list; no shell is ever invoked.
@@ -264,6 +264,7 @@ Scene transitions (cut only), text sources, filters (chroma key, crop, colour co
 ---
 
 ## 7. Changelog
+- **1.5.1**: **audit release.** Fixed: a stalled stream kept showing its last healthy bitrate (now 0 after 3 s without data); the default next/previous-scene hotkeys clashed with Intel's Ctrl+Alt+Arrow screen rotation (now Ctrl+Alt+PageDown/PageUp, old defaults migrate); hotkey presses made while a dialog was open fired seconds later (events older than 1.5 s are dropped); loading a profile did not re-register its hotkeys; the Setup Wizard asked three pages of questions before telling you recording was running; its capture-area origin was unchecked; the window list is capped at 200; Stream Health text did not follow Dark/Light switches. Known limits: global hotkeys also fire while a modal dialog is open (only the age limit applies); window sources stretch if the window is resized (press 1:1).
 - **1.5.0**: **streamer release.** *Stream Health* window (Ctrl+H) with measured bitrate, fps, encode speed, dropped frames, audio loss, per-destination link state and reconnect counts; kbps in the LIVE badge. *Global hotkeys* on Windows (record, go live, next/previous scene, screenshot, scenes 1–9; configurable, conflict-checked). *First-run wizard* (screen, audio, destination) and Help → Setup Wizard. New *Window Capture* source (Windows gdigrab title, X11 window id) and a *Drag area…* picker for Display regions. Notes: window capture needs the window visible and unobscured; global hotkeys and Windows window enumeration are compiled and checked by the Windows CI job but could only be exercised interactively on Windows. CI gained an X11 window-capture test.
 - **1.4.0**: **UX release** (see *The window at a glance*). Status badges with timers, state-aware Record/Go Live buttons, clickable visibility dots, drag-snap with guides, arrow-key nudge, scene hotkeys 1–9, Ctrl+N / Ctrl+Shift+N, empty-scene hint, dB scale on the meters, an accent-blue selection with a clearer handle (red read as an error and vanished on red sources), the opacity label beside its slider, more tooltips, and the window size is remembered. The status bar now shows `lagged N` only when frames were actually late.
 - **1.3.4**: audit release.
