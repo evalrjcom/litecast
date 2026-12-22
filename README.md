@@ -1,8 +1,8 @@
-# LiteCast Studio v1.4.0 — User & Developer Guide
+# LiteCast Studio v1.5.0 — User & Developer Guide
 
 [![CI](https://github.com/evalrjcom/litecast/actions/workflows/ci.yml/badge.svg)](https://github.com/evalrjcom/litecast/actions/workflows/ci.yml)
 
-`litecast_v1.4.0` is a lightweight, OBS-style screen recorder and live streamer written in Rust with an FLTK interface. It ships as one source file (`src/main.rs`) with three crate dependencies (`fltk`, `serde`, `serde_json`), plus `wasapi` and `windows-sys` on Windows only and `libc` on Linux/macOS (local-time log stamps). It drives **ffmpeg** as an external worker for capture and encoding.
+`litecast_v1.5.0` is a lightweight, OBS-style screen recorder and live streamer written in Rust with an FLTK interface. It ships as one source file (`src/main.rs`) with three crate dependencies (`fltk`, `serde`, `serde_json`), plus `wasapi` and `windows-sys` on Windows only and `libc` on Linux/macOS (local-time log stamps). It drives **ffmpeg** as an external worker for capture and encoding.
 
 ---
 
@@ -11,7 +11,7 @@
 | Area | What you get |
 |---|---|
 | Scenes | Unlimited* scenes; add / remove / rename / reorder; instant cut switching |
-| Sources | Display capture (region or full screen, multi-monitor), webcam / video device, media file (loop), image (alpha preserved), solid colour |
+| Sources | Display capture (region or full screen, multi-monitor, **drag-to-select area**), **single application window**, webcam / video device, media file (loop), image (alpha preserved), solid colour |
 | Layout | Z-order up/down, show/hide, X/Y/W/H, opacity 0–100 %, Fill / Center / 1:1 buttons |
 | Preview | Live preview. Click to select, drag to move, Shift-drag (or grab the red corner handle) to resize |
 | Recording | mkv (default, crash-safe), mp4 (faststart), mov, flv, ts. Never overwrites existing files |
@@ -20,6 +20,9 @@
 | Audio processing | **Mic compressor + noise gate + rumble filter**, **auto-levelling** of mic and desktop to one loudness target so neither is louder than the other, optional ducking of desktop audio while you talk, master limiter. **Live VU meters** for Mic, Desktop and Master. Audio Mixer dialog (Ctrl+M) |
 | Encoders | libx264, NVENC, QuickSync, AMF, VAAPI, VideoToolbox (whichever your ffmpeg provides) |
 | Look | **Dark theme** by default; Settings → Theme switches to Light (the classic look) or System (follows your Windows, macOS or GNOME setting). Applies instantly, no restart |
+| Stream health | **Stream Health window (Ctrl+H)**: live bitrate, fps, encode speed, dropped frames, audio loss, per-destination link state and reconnect counts; kbps also in the LIVE badge |
+| Hotkeys | **System-wide hotkeys (Windows)** to go live, record, switch scenes or take a screenshot while a game has focus |
+| Setup | **First-run wizard** (3 steps: screen, microphone + desktop audio, Kick / Rumble / other destination); re-run from Help → Setup Wizard |
 | Extras | PNG screenshot (F12), JSON profiles, headless `--record N` / `--stream N` modes for scheduled or cron use |
 
 \*Hard caps of 64 scenes and 64 sources per scene protect against corrupt profiles.
@@ -74,9 +77,10 @@ litecast [--profile FILE] [--record SECONDS] [--stream SECONDS] [--version] [--h
 
 ## 4. Using it
 
-1. **First launch** creates *Scene 1* with a full-screen Display Capture of the primary monitor, fitted to a 1920×1080 canvas.
+1. **First launch** opens the **setup wizard** (screen → audio → destination) and then creates *Scene 1* with a Display Capture. Press **Skip** to start with defaults. Run it again any time from **Help → Setup Wizard…**.
 2. **Add sources** with the **+** under *Sources*. Choose a type and fill in:
-   - *Display*: the target is the X display (`:0.0`) on Linux, `desktop` on Windows (or `title=Window Name` to capture one window), or the screen index on macOS. Pick a monitor to auto-fill the region.
+   - *Display*: the target is the X display (`:0.0`) on Linux, `desktop` on Windows, or the screen index on macOS. Pick a monitor to auto-fill the region, or press **Drag area…** and drag a rectangle anywhere on the desktop (Esc cancels) to fill X / Y / W / H.
+   - *Window Capture* (1.5.0): press **Detect**, choose the application window, press OK. The source is sized to the window's current shape. Linux uses the X11 window id (needs `xwininfo`, package `x11-utils`); Windows matches the exact window title. Keep the window **open, not minimised and not covered**: X11 grabs screen pixels, so anything on top of it is captured too, and a minimised window captures black. If you resize the window, select the source and press **1:1**.
    - *Webcam*: press **Detect** to list devices. Size (e.g. `1280x720`) and FPS are optional.
    - *Media / Image*: use **Browse…**.
    - *Color*: pick a colour; use opacity for tints.
@@ -85,6 +89,12 @@ litecast [--profile FILE] [--record SECONDS] [--stream SECONDS] [--version] [--h
 5. **Record** (Ctrl+R) and **Stream** (Ctrl+L) run independently and can run at the same time.
 6. **Screenshot** (F12) saves a PNG of the composed canvas to the recording folder.
 7. Profiles auto-save every 15 s when changed, and on exit. Ctrl+S saves now; File → Save As / Load handle other files.
+
+### Stream health, hotkeys, wizard & window capture (1.5.0)
+- **Stream Health (Ctrl+H, Controls → Stream Health…)** is a small live window while streaming: status verdict (*Healthy / destinations reconnecting / encoder too slow / audio dropped*), bitrate, frame rate, encode speed (below 1.00x means the encoder cannot keep up), dropped and duplicated frames, audio lost, and one row per destination with `✓ connected` or `⟳ reconnecting` plus how many times it reconnected. The LIVE badge in the status bar also shows the current kbps.
+  - *How the bitrate is measured:* ffmpeg's `tee` muxer reports no throughput, so LiteCast adds one extra MPEG-TS output on stdout and counts its bytes locally (about 8 % above the FLV payload sent to each platform). ffmpeg's `-progress` stream supplies fps, speed and drop counters. Per-destination *throughput* is not available; per-destination *link state* is.
+- **Global hotkeys (Controls → Global Hotkeys…)**, Windows only. Defaults: `Ctrl+Alt+R` record, `Ctrl+Alt+L` go live, `Ctrl+Alt+→/←` next/previous scene, `Ctrl+Alt+S` screenshot, `Ctrl+Alt+1…9` scene 1–9. Every binding needs at least one modifier (Ctrl, Alt, Shift, Win) so a plain key can never be hijacked; the dialog rejects typos and duplicate combinations. If another program already owns a combination, the log says `[hotkeys] could not register …`. On Linux and macOS the bindings are saved but not active (use the menu shortcuts); there is no portable global-hotkey API for X11/Wayland without extra dependencies.
+- **Setup wizard**: *1 Screen* (pick a screen, all screens, or drag a custom area), *2 Audio* (microphone and desktop device, from the same list as Settings), *3 Go live* (Kick, Rumble, Twitch, YouTube, Custom, or *Skip — record only*; the URL fills in, paste the key). The destination is validated exactly like the Destinations dialog before it is saved. Running it again updates the first Display source, the audio devices and that service's destination, and leaves everything else alone.
 
 ### The window at a glance (1.4.0)
 - **Status bar:** a red **● REC** badge and a blue **● LIVE** badge (each with its timer) appear while those are running; an amber badge means reconnecting or a problem. When idle it says *Ready*.
@@ -101,6 +111,7 @@ litecast [--profile FILE] [--record SECONDS] [--stream SECONDS] [--version] [--h
 | Ctrl+R | Toggle recording |
 | Ctrl+L | Toggle streaming |
 | F12 | Screenshot |
+| Ctrl+H | Stream Health window |
 | 1 – 9 | Switch to scene 1–9 (not while typing in a field) |
 | Ctrl+N / Ctrl+Shift+N | Add scene / Add source |
 | Arrow keys (preview focused) | Nudge the selected source 1 px; hold Shift for 10 px |
@@ -170,6 +181,9 @@ The mic always passes through an 80 Hz high-pass (desk thumps, rumble). Turn aut
 
 | Symptom | Fix |
 |---|---|
+| Window Capture is black or shows another window | The window is minimised or covered (X11 grabs screen pixels). Un-minimise it and keep it uncovered; on Windows the title must match exactly, so press Detect again if the title changed |
+| Global hotkey does nothing | Windows only. Open Controls → Global Hotkeys, check the box is ticked and the combination parses; the log shows `could not register` when another program owns it |
+| Stream Health shows *Encoder is too slow* | Encode speed is below 1.00x: lower canvas/FPS, use a faster x264 preset or a hardware encoder |
 | Black display source on Linux | You are on pure Wayland. Log in to an X11 session, or capture an XWayland app |
 | "ffmpeg NOT FOUND" in the status bar | Install ffmpeg or set the full path in Settings |
 | Source shows `error:` under Transform | Read the Log panel. The source retries automatically (1 s → 10 s backoff) |
@@ -215,7 +229,7 @@ Audio:  mic (WASAPI / ffmpeg helper) ─▶ ring ─▶ HPF ─▶ gate ─▶ c
 
 ### Tests
 ```bash
-DISPLAY=:0 cargo test --release   # 18 unit tests: blending, clipping, sanitising, args, redaction, destinations, migration, pre-flight, audio transport (incl. L/R alignment, NaN guard), DSP (HPF, gate, compressor, auto-level balance, ducking, limiter), v1.3.1 hardening, v1.3.2 efficiency (chunk reuse, drop reporting), v1.3.3 theme (whitelist, old-profile default, theme resolution), v1.3.4 audit (protocol-injection guard, scene pixel budget, URL masking, unique names, non-blocking panic log), v1.4.0 UX (drag snapping, window-size restore)
+DISPLAY=:0 cargo test --release   # 22 unit tests: blending, clipping, sanitising, args, redaction, destinations, migration, pre-flight, audio transport (incl. L/R alignment, NaN guard), DSP (HPF, gate, compressor, auto-level balance, ducking, limiter), v1.3.1 hardening, v1.3.2 efficiency (chunk reuse, drop reporting), v1.3.3 theme (whitelist, old-profile default, theme resolution), v1.3.4 audit (protocol-injection guard, scene pixel budget, URL masking, unique names, non-blocking panic log), v1.4.0 UX (drag snapping, window-size restore), v1.5.0 (progress parsing and health verdicts, hotkey parser/conflicts/sanitiser, X11 window list and id validation, window capture args, drag geometry, wizard apply)
 ```
 (One test builds a default profile, which queries monitor geometry, so it needs an X display; Xvfb works.)
 
@@ -227,7 +241,7 @@ End-to-end audio check (test-only `lavfi` backend, enabled by `LITECAST_TEST_AUD
 - **Windows** (latest): clippy and release build, which compiles the WASAPI and named-pipe code.
 - Artifacts are `litecast_v<ver>-linux-x86_64.tar.gz` and `litecast_v<ver>-windows-x86_64.zip`, each with a SHA-256 file. Download them from the run page.
 - **Release**: bump `version` in `Cargo.toml` and the version in this README's title, commit, then
-  `git tag v1.4.0 && git push origin refs/tags/v1.4.0`. The tag must match `Cargo.toml`, otherwise CI fails, and the binaries are attached to a GitHub release automatically.
+  `git tag v1.5.0 && git push origin refs/tags/v1.5.0`. The tag must match `Cargo.toml`, otherwise CI fails, and the binaries are attached to a GitHub release automatically.
 
 ### Security model
 - Every child process is spawned with an argv list; no shell is ever invoked.
@@ -250,6 +264,7 @@ Scene transitions (cut only), text sources, filters (chroma key, crop, colour co
 ---
 
 ## 7. Changelog
+- **1.5.0**: **streamer release.** *Stream Health* window (Ctrl+H) with measured bitrate, fps, encode speed, dropped frames, audio loss, per-destination link state and reconnect counts; kbps in the LIVE badge. *Global hotkeys* on Windows (record, go live, next/previous scene, screenshot, scenes 1–9; configurable, conflict-checked). *First-run wizard* (screen, audio, destination) and Help → Setup Wizard. New *Window Capture* source (Windows gdigrab title, X11 window id) and a *Drag area…* picker for Display regions. Notes: window capture needs the window visible and unobscured; global hotkeys and Windows window enumeration are compiled and checked by the Windows CI job but could only be exercised interactively on Windows. CI gained an X11 window-capture test.
 - **1.4.0**: **UX release** (see *The window at a glance*). Status badges with timers, state-aware Record/Go Live buttons, clickable visibility dots, drag-snap with guides, arrow-key nudge, scene hotkeys 1–9, Ctrl+N / Ctrl+Shift+N, empty-scene hint, dB scale on the meters, an accent-blue selection with a clearer handle (red read as an error and vanished on red sources), the opacity label beside its slider, more tooltips, and the window size is remembered. The status bar now shows `lagged N` only when frames were actually late.
 - **1.3.4**: audit release.
   - **Security:** a local Media/Image path that contained `://` (for example `concat:/etc/hosts|http://x/y`) skipped the `file:` prefix, so ffmpeg could treat it as a protocol and read arbitrary local files into the video. Only a leading network scheme (`http`, `https`, `rtmp(s)`, `rtsp(s)`, `srt`, `udp`, `tcp`, `rtp`, `mms*`, `ftp`, `sftp`) is now passed through.

@@ -37,7 +37,7 @@ jobs:
             cmake ninja-build pkg-config \
             libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev \
             libxrender-dev libxfixes-dev libpango1.0-dev libcairo2-dev \
-            libgl1-mesa-dev libglu1-mesa-dev xvfb xauth ffmpeg
+            libgl1-mesa-dev libglu1-mesa-dev xvfb xauth ffmpeg x11-utils xterm
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -124,6 +124,43 @@ jobs:
             echo "destination $i: video=$v audio=$a packets"
             [ "${v:-0}" -ge 90 ] && [ "${a:-0}" -ge 100 ] || { echo "::error::destination $i incomplete"; exit 1; }
           done
+
+      - name: Window capture test (X11 window id via xwininfo)
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP/win"; mkdir -p "$T/rec"
+          cat > "$T/profile.tmpl" <<'JSON'
+          {"format":1,
+           "settings":{"canvas_w":640,"canvas_h":360,"fps":30,"audio_api":"none","rec_dir":"__REC__","rec_format":"mkv"},
+           "scenes":[{"name":"W","sources":[
+             {"id":1,"name":"Terminal","kind":{"type":"window","target":"__ID__","cursor":false},
+              "visible":true,"x":0,"y":0,"w":640,"h":360,"opacity":255}]}],
+           "current":0}
+          JSON
+          cat > "$T/run.sh" <<'SH'
+          #!/bin/sh
+          set -eu
+          T="$1"
+          # Placed to the right so LiteCast's own window never overlaps it.
+          xterm -T "LC Window Test" -bg '#204060' -fg '#a0f080' -geometry 50x16+1250+100 \
+            -e sh -c 'while true; do echo litecast window capture test; sleep 0.3; done' &
+          XP=$!
+          sleep 2
+          ID=$(xwininfo -root -tree | awk '/"LC Window Test"/ {print $1; exit}')
+          [ -n "$ID" ] || { echo "xterm window not found"; kill $XP; exit 1; }
+          echo "window id $ID"
+          sed -e "s|__ID__|$ID|" -e "s|__REC__|$T/rec|" "$T/profile.tmpl" > "$T/profile.json"
+          ./target/release/litecast --profile "$T/profile.json" --record 4
+          kill $XP || true
+          SH
+          chmod +x "$T/run.sh"
+          timeout 90 xvfb-run -a -s "-screen 0 1920x1080x24" "$T/run.sh" "$T"
+          f=$(ls "$T"/rec/*.mkv | head -1)
+          n=$(ffprobe -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of csv=p=0 "$f")
+          # Average colour of one frame must be far from black (window is #204060).
+          sum=$(ffmpeg -v error -ss 2 -i "$f" -frames:v 1 -vf scale=1:1 -f rawvideo -pix_fmt rgb24 - | od -An -tu1 | awk '{print $1+$2+$3}')
+          echo "window capture: $n packets, rgb sum $sum"
+          [ "${n:-0}" -ge 90 ] && [ "${sum:-0}" -ge 120 ] || { echo "::error::window capture produced black/short video"; exit 1; }
 
       - name: Audio balance test (mixer, auto-level, -20 dB target)
         env:

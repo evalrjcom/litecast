@@ -1,5 +1,5 @@
 // =============================================================================
-//  litecast_v1.4.0 — LiteCast Studio
+//  litecast_v1.5.0 — LiteCast Studio
 //  A lightweight OBS-style recorder / live streamer in Rust + FLTK.
 //
 //  Architecture (one process, ffmpeg used as an external worker binary):
@@ -25,6 +25,17 @@
 //  Runtime: ffmpeg >= 4.4 on PATH (or set in Settings).
 //
 //  Changelog
+//   1.5.0  Streamer release. Stream Health window (Ctrl+H): live bitrate
+//          (measured on a local byte-meter output), frame rate, encode speed,
+//          dropped/duplicated frames, audio loss and per-destination link
+//          state with reconnect counts; the LIVE badge shows kbps. System-wide
+//          hotkeys (Windows; Controls → Global Hotkeys): record, go live,
+//          next/previous scene, screenshot, scenes 1-9. First-run setup wizard
+//          (also Help → Setup Wizard): screen/area, microphone + desktop
+//          audio, Kick/Rumble/Twitch/YouTube/custom destination. New "Window
+//          Capture" source (one application window; Windows gdigrab title,
+//          X11 window id) and a drag-to-select capture area for Display
+//          sources. Search "v1.5.0".
 //   1.4.0  UX release. Status bar shows REC / LIVE / warning badges with
 //          timers; the Record and Go Live buttons carry state and elapsed
 //          time; clickable ●/○ visibility dots (hidden sources dimmed);
@@ -98,7 +109,7 @@ use fltk::{
     dialog, draw,
     enums::{Align, Color, ColorDepth, Event, Font, FrameType, Key, Shortcut},
     frame::Frame,
-    group::Flex,
+    group::{Flex, Group},
     image::RgbImage,
     input::{Input, IntInput, SecretInput},
     menu::{Choice, MenuBar, MenuFlag},
@@ -333,8 +344,307 @@ struct Settings {
     /// v1.4.0: main window size, restored on the next start.
     win_w: u32,
     win_h: u32,
+    /// v1.5.0: system-wide hotkeys (Windows) so a streamer can switch scenes
+    /// or start/stop while a game has focus.
+    hotkeys_on: bool,
+    hotkeys: Vec<Hotkey>,
     ffmpeg_path: String,
     vaapi_device: String,
+}
+
+// ----------------------------------------------------------------------------
+// Global hotkeys (v1.5.0)
+// ----------------------------------------------------------------------------
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Hotkey {
+    /// "record", "stream", "next_scene", "prev_scene", "screenshot", "scene1".."scene9"
+    action: String,
+    /// "Ctrl+Alt+R" style binding; empty = unbound.
+    keys: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HotAction {
+    ToggleRecord,
+    ToggleStream,
+    NextScene,
+    PrevScene,
+    Screenshot,
+    Scene(usize),
+}
+
+const HOT_IDS: [&str; 14] = [
+    "record",
+    "stream",
+    "next_scene",
+    "prev_scene",
+    "screenshot",
+    "scene1",
+    "scene2",
+    "scene3",
+    "scene4",
+    "scene5",
+    "scene6",
+    "scene7",
+    "scene8",
+    "scene9",
+];
+
+fn hot_action(id: &str) -> Option<HotAction> {
+    Some(match id {
+        "record" => HotAction::ToggleRecord,
+        "stream" => HotAction::ToggleStream,
+        "next_scene" => HotAction::NextScene,
+        "prev_scene" => HotAction::PrevScene,
+        "screenshot" => HotAction::Screenshot,
+        _ => {
+            let n: usize = id.strip_prefix("scene")?.parse().ok()?;
+            if !(1..=9).contains(&n) {
+                return None;
+            }
+            HotAction::Scene(n)
+        }
+    })
+}
+
+fn hot_label(id: &str) -> String {
+    match id {
+        "record" => "Start / stop recording".into(),
+        "stream" => "Go live / stop stream".into(),
+        "next_scene" => "Next scene".into(),
+        "prev_scene" => "Previous scene".into(),
+        "screenshot" => "Screenshot".into(),
+        _ => format!("Switch to scene {}", id.trim_start_matches("scene")),
+    }
+}
+
+fn default_hotkey(id: &str) -> &'static str {
+    match id {
+        "record" => "Ctrl+Alt+R",
+        "stream" => "Ctrl+Alt+L",
+        "next_scene" => "Ctrl+Alt+Right",
+        "prev_scene" => "Ctrl+Alt+Left",
+        "screenshot" => "Ctrl+Alt+S",
+        "scene1" => "Ctrl+Alt+1",
+        "scene2" => "Ctrl+Alt+2",
+        "scene3" => "Ctrl+Alt+3",
+        "scene4" => "Ctrl+Alt+4",
+        "scene5" => "Ctrl+Alt+5",
+        "scene6" => "Ctrl+Alt+6",
+        "scene7" => "Ctrl+Alt+7",
+        "scene8" => "Ctrl+Alt+8",
+        "scene9" => "Ctrl+Alt+9",
+        _ => "",
+    }
+}
+
+fn default_hotkeys() -> Vec<Hotkey> {
+    HOT_IDS
+        .iter()
+        .map(|id| Hotkey {
+            action: id.to_string(),
+            keys: default_hotkey(id).to_string(),
+        })
+        .collect()
+}
+
+/// Keep exactly one entry per known action, in canonical order; unknown
+/// actions are dropped, missing ones get their default; bindings that do not
+/// parse are cleared (never trust the profile file).
+fn sanitize_hotkeys(v: &mut Vec<Hotkey>) {
+    let old = std::mem::take(v);
+    for id in HOT_IDS {
+        let keys = match old.iter().find(|h| h.action == id) {
+            Some(h) => {
+                let k = truncate_chars(h.keys.trim(), 40);
+                if k.is_empty() || parse_hotkey(&k).is_ok() {
+                    k
+                } else {
+                    String::new()
+                }
+            }
+            None => default_hotkey(id).to_string(),
+        };
+        v.push(Hotkey {
+            action: id.to_string(),
+            keys,
+        });
+    }
+}
+
+// Win32 modifier bit values (RegisterHotKey); defined here so the parser is
+// testable on every OS.
+const HK_ALT: u32 = 1;
+const HK_CTRL: u32 = 2;
+const HK_SHIFT: u32 = 4;
+const HK_WIN: u32 = 8;
+
+/// Parse "Ctrl+Alt+R" into (modifier bits, virtual-key code). At least one
+/// modifier is required so a plain key can never be hijacked system-wide.
+fn parse_hotkey(s: &str) -> Result<(u32, u32), String> {
+    let mut mods = 0u32;
+    let mut key: Option<u32> = None;
+    for part in s.split('+') {
+        let t = part.trim().to_ascii_lowercase();
+        if t.is_empty() {
+            return Err("empty key name (stray '+')".into());
+        }
+        let m = match t.as_str() {
+            "ctrl" | "control" | "ctl" => HK_CTRL,
+            "alt" => HK_ALT,
+            "shift" => HK_SHIFT,
+            "win" | "super" | "meta" | "cmd" => HK_WIN,
+            _ => 0,
+        };
+        if m != 0 {
+            mods |= m;
+            continue;
+        }
+        if key.is_some() {
+            return Err("only one non-modifier key is allowed".into());
+        }
+        let vk = match t.as_str() {
+            k if k.len() == 1 && k.as_bytes()[0].is_ascii_lowercase() => {
+                (k.as_bytes()[0] - b'a') as u32 + 0x41
+            }
+            k if k.len() == 1 && k.as_bytes()[0].is_ascii_digit() => {
+                (k.as_bytes()[0] - b'0') as u32 + 0x30
+            }
+            k if k.starts_with('f')
+                && k[1..].parse::<u32>().is_ok_and(|n| (1..=24).contains(&n)) =>
+            {
+                0x70 + k[1..].parse::<u32>().unwrap_or(1) - 1
+            }
+            "left" => 0x25,
+            "up" => 0x26,
+            "right" => 0x27,
+            "down" => 0x28,
+            "space" => 0x20,
+            "enter" | "return" => 0x0D,
+            "tab" => 0x09,
+            "home" => 0x24,
+            "end" => 0x23,
+            "pageup" | "pgup" => 0x21,
+            "pagedown" | "pgdn" => 0x22,
+            "insert" | "ins" => 0x2D,
+            "delete" | "del" => 0x2E,
+            "pause" => 0x13,
+            _ => return Err(format!("unknown key '{}'", part.trim())),
+        };
+        key = Some(vk);
+    }
+    let vk = key.ok_or("no key given (only modifiers)")?;
+    if mods == 0 {
+        return Err("add at least one modifier (Ctrl, Alt, Shift or Win)".into());
+    }
+    Ok((mods, vk))
+}
+
+/// Pairs of actions whose bindings collide (case/order-insensitive). Pure.
+fn hotkey_conflicts(v: &[Hotkey]) -> Vec<(String, String)> {
+    let mut out = vec![];
+    for (i, a) in v.iter().enumerate() {
+        let Ok(pa) = parse_hotkey(&a.keys) else {
+            continue;
+        };
+        for b in &v[i + 1..] {
+            if parse_hotkey(&b.keys).is_ok_and(|pb| pb == pa) {
+                out.push((a.action.clone(), b.action.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Events from the global-hotkey thread; drained on the UI thread.
+static HOT_Q: Mutex<VecDeque<HotAction>> = Mutex::new(VecDeque::new());
+/// Registration failures (e.g. combo already owned by another program).
+static HOT_ERR: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[cfg(windows)]
+mod hotkey_win {
+    use super::*;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_HOTKEY};
+
+    static PENDING: Mutex<Option<Vec<(HotAction, String, u32, u32)>>> = Mutex::new(None);
+    static STARTED: AtomicBool = AtomicBool::new(false);
+
+    /// Replace the registered set. A single worker thread owns the
+    /// registrations (they are bound to the registering thread's queue) and
+    /// polls every 20 ms: simple, race-free, ~0 CPU.
+    pub fn apply(binds: Vec<(HotAction, String, u32, u32)>) {
+        *lock(&PENDING) = Some(binds);
+        if STARTED.swap(true, Relaxed) {
+            return;
+        }
+        let r = thread::Builder::new().name("hotkeys".into()).spawn(|| {
+            let mut ids: Vec<(i32, HotAction)> = vec![];
+            loop {
+                if let Some(binds) = lock(&PENDING).take() {
+                    for (id, _) in ids.drain(..) {
+                        // SAFETY: id was registered by this thread.
+                        unsafe { UnregisterHotKey(std::ptr::null_mut(), id) };
+                    }
+                    for (n, (act, name, mods, vk)) in binds.into_iter().enumerate() {
+                        let id = n as i32 + 1;
+                        // SAFETY: plain FFI call, null HWND = thread queue.
+                        let ok = unsafe {
+                            RegisterHotKey(std::ptr::null_mut(), id, mods | MOD_NOREPEAT, vk)
+                        };
+                        if ok != 0 {
+                            ids.push((id, act));
+                        } else {
+                            lock(&HOT_ERR).push(name);
+                        }
+                    }
+                }
+                // SAFETY: MSG is plain data; zeroed is a valid initial value.
+                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                // SAFETY: standard message pump for this thread's queue.
+                while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0
+                {
+                    if msg.message == WM_HOTKEY
+                        && let Some((_, act)) = ids.iter().find(|(i, _)| *i as usize == msg.wParam)
+                    {
+                        let mut q = lock(&HOT_Q);
+                        if q.len() < 64 {
+                            q.push_back(*act);
+                        }
+                        drop(q);
+                        app::awake();
+                    }
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        if r.is_err() {
+            STARTED.store(false, Relaxed);
+        }
+    }
+}
+
+/// (Re)register the configured global hotkeys. Windows only; elsewhere the
+/// request is logged once by the caller.
+fn hotkeys_apply(s: &Settings) {
+    let binds: Vec<(HotAction, String, u32, u32)> = if s.hotkeys_on {
+        s.hotkeys
+            .iter()
+            .filter_map(|h| {
+                let a = hot_action(&h.action)?;
+                let (m, vk) = parse_hotkey(&h.keys).ok()?;
+                Some((a, format!("{} ({})", h.keys, hot_label(&h.action)), m, vk))
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    #[cfg(windows)]
+    hotkey_win::apply(binds);
+    #[cfg(not(windows))]
+    let _ = binds;
 }
 
 fn home_dir() -> PathBuf {
@@ -376,6 +686,8 @@ impl Default for Settings {
             theme: "dark".into(),
             win_w: 1280,
             win_h: 820,
+            hotkeys_on: true,
+            hotkeys: default_hotkeys(),
             audio_dsp: AudioDsp::default(),
             ffmpeg_path: "ffmpeg".into(),
             vaapi_device: "/dev/dri/renderD128".into(),
@@ -411,6 +723,12 @@ enum SourceKind {
         g: u8,
         b: u8,
     },
+    /// v1.5.0: capture one application window. `target` is the window title
+    /// on Windows (gdigrab `title=`) or the X11 window id (`0x…`) on Linux.
+    Window {
+        target: String,
+        cursor: bool,
+    },
 }
 impl SourceKind {
     fn label(&self) -> &'static str {
@@ -420,6 +738,7 @@ impl SourceKind {
             SourceKind::Media { .. } => "Media",
             SourceKind::Image { .. } => "Image",
             SourceKind::Color { .. } => "Color",
+            SourceKind::Window { .. } => "Window",
         }
     }
     fn index(&self) -> i32 {
@@ -429,6 +748,7 @@ impl SourceKind {
             SourceKind::Media { .. } => 2,
             SourceKind::Image { .. } => 3,
             SourceKind::Color { .. } => 4,
+            SourceKind::Window { .. } => 5,
         }
     }
 }
@@ -559,6 +879,7 @@ fn sanitize(p: &mut Profile) {
     }
     s.win_w = s.win_w.clamp(900, 7680); // v1.4.0: never restore an unusable size
     s.win_h = s.win_h.clamp(600, 4320);
+    sanitize_hotkeys(&mut s.hotkeys);
     if !THEMES.contains(&s.theme.as_str()) {
         s.theme = d.theme.clone(); // v1.3.3: whitelist
     }
@@ -662,6 +983,9 @@ fn sanitize(p: &mut Profile) {
                     *path = truncate_chars(&path.replace('\0', ""), 4096);
                 }
                 SourceKind::Color { .. } => {}
+                SourceKind::Window { target, .. } => {
+                    *target = truncate_chars(&target.replace('\0', ""), 512);
+                }
             }
         }
     }
@@ -1067,6 +1391,169 @@ fn parse_avfoundation(ff: &str) -> (DevList, DevList) {
     (v, a)
 }
 
+/// An X11 window id as printed by xwininfo: 0x + 1..=16 hex digits.
+fn valid_x11_window_id(s: &str) -> bool {
+    let s = s.trim();
+    s.len() <= 18
+        && s.strip_prefix("0x")
+            .is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Parse `xwininfo -root -tree` into (window id, "Title  [WxH]") pairs.
+/// Skips unnamed, tiny (<64 px) and duplicate windows. Pure, unit-tested.
+fn parse_xwininfo_tree(text: &str) -> DevList {
+    let mut out: DevList = vec![];
+    for l in text.lines() {
+        let l = l.trim();
+        let Some((id, rest)) = l.split_once(' ') else {
+            continue;
+        };
+        if !valid_x11_window_id(id) || !rest.starts_with('"') {
+            continue;
+        }
+        let Some(end) = rest.find("\": (") else {
+            continue;
+        };
+        let title = &rest[1..end];
+        // geometry token looks like 1920x1080+0+0 (first WxH after the class tuple)
+        let geo = rest[end..]
+            .split_whitespace()
+            .find(|t| t.contains('x') && t.contains('+') && t.as_bytes()[0].is_ascii_digit());
+        let Some((w, h)) = geo.and_then(|g| {
+            let wh = g.split('+').next()?;
+            let (w, h) = wh.split_once('x')?;
+            Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
+        }) else {
+            continue;
+        };
+        if title.trim().is_empty() || w < 64 || h < 64 || out.iter().any(|o| o.0 == id) {
+            continue;
+        }
+        out.push((
+            id.to_string(),
+            format!("{}  [{w}x{h}]", truncate_chars(title, 80)),
+        ));
+    }
+    out
+}
+
+/// Width/height from `xwininfo -id` output. Pure, unit-tested.
+fn parse_xwininfo_size(text: &str) -> Option<(u32, u32)> {
+    let get = |k: &str| -> Option<u32> {
+        text.lines()
+            .find_map(|l| l.trim().strip_prefix(k))
+            .and_then(|v| v.trim().parse::<u32>().ok())
+    };
+    let (w, h) = (get("Width:")?, get("Height:")?);
+    (w > 0 && h > 0 && w <= 16384 && h <= 16384).then_some((w, h))
+}
+
+/// Current size of the captured window, so a new Window source gets the
+/// right aspect ratio instead of being stretched to the canvas.
+fn window_native_size(target: &str) -> Option<(u32, u32)> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect};
+        let t: Vec<u16> = target.trim().encode_utf16().chain(Some(0)).collect();
+        // SAFETY: `t` is NUL-terminated and outlives the call.
+        let h = unsafe { FindWindowW(std::ptr::null(), t.as_ptr()) };
+        if h.is_null() {
+            return None;
+        }
+        // SAFETY: RECT is plain data; h was just returned by FindWindowW.
+        let mut r: RECT = unsafe { std::mem::zeroed() };
+        if unsafe { GetWindowRect(h, &mut r) } == 0 {
+            return None;
+        }
+        let (w, hh) = (r.right - r.left, r.bottom - r.top);
+        (w > 0 && hh > 0).then_some((w as u32, hh as u32))
+    }
+    #[cfg(not(windows))]
+    {
+        if !valid_x11_window_id(target) {
+            return None;
+        }
+        let (o, _, _) = run_tool(
+            "xwininfo",
+            &["-id".to_string(), target.trim().to_string()],
+            None,
+            64 * 1024,
+            Duration::from_secs(3),
+            None,
+        )
+        .ok()?;
+        parse_xwininfo_size(&String::from_utf8_lossy(&o))
+    }
+}
+
+/// Top-level application windows the user could capture.
+fn detect_windows() -> DevList {
+    #[cfg(windows)]
+    {
+        win_enum_windows()
+    }
+    #[cfg(not(windows))]
+    {
+        match run_tool(
+            "xwininfo",
+            &["-root".to_string(), "-tree".to_string()],
+            None,
+            2 * 1024 * 1024,
+            Duration::from_secs(4),
+            None,
+        ) {
+            Ok((o, _, _)) => parse_xwininfo_tree(&String::from_utf8_lossy(&o)),
+            Err(_) => vec![],
+        }
+    }
+}
+
+#[cfg(windows)]
+fn win_enum_windows() -> DevList {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, IsIconic,
+        IsWindowVisible, WS_EX_TOOLWINDOW,
+    };
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> i32 {
+        // SAFETY: lp is the &mut Vec<String> passed by win_enum_windows below,
+        // alive for the whole (synchronous) EnumWindows call.
+        let v = unsafe { &mut *(lp as *mut Vec<String>) };
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                return 1;
+            }
+            if (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32) & WS_EX_TOOLWINDOW != 0 {
+                return 1;
+            }
+            let n = GetWindowTextLengthW(hwnd);
+            if n <= 0 || n > 1024 || v.len() >= 512 {
+                return 1;
+            }
+            let mut b = vec![0u16; n as usize + 1];
+            let got = GetWindowTextW(hwnd, b.as_mut_ptr(), b.len() as i32);
+            if got > 0 {
+                let t = String::from_utf16_lossy(&b[..got as usize]);
+                if !t.trim().is_empty() && !v.contains(&t) {
+                    v.push(t);
+                }
+            }
+        }
+        1
+    }
+    let mut titles: Vec<String> = vec![];
+    // SAFETY: synchronous call; the callback only touches `titles`.
+    unsafe {
+        EnumWindows(Some(cb), &mut titles as *mut Vec<String> as LPARAM);
+    }
+    titles.sort_by_key(|t| t.to_lowercase());
+    titles
+        .into_iter()
+        .map(|t| (t.clone(), truncate_chars(&t, 90)))
+        .collect()
+}
+
 fn detect_video_devices(ff: &str) -> DevList {
     if cfg!(windows) {
         parse_dshow(ff).0
@@ -1145,11 +1632,114 @@ fn detect_audio_devices(api: &str, ff: &str) -> DevList {
     }
 }
 
+/// kbps for `bytes` moved in `dt`. Pure.
+fn rate_kbps(bytes: u64, dt: Duration) -> f64 {
+    let s = dt.as_secs_f64();
+    if s <= 0.0 {
+        0.0
+    } else {
+        bytes as f64 * 8.0 / 1000.0 / s
+    }
+}
+
+/// Count the bytes ffmpeg writes to stdout (the meter slave) and publish a
+/// ~1 s bitrate into `stats`. Always drains, so ffmpeg can never block on it.
+fn spawn_meter(mut out: std::process::ChildStdout, stats: Arc<Mutex<StreamStats>>) {
+    let _ = thread::Builder::new().name("meter".into()).spawn(move || {
+        let mut buf = vec![0u8; 64 * 1024];
+        let (mut win_bytes, mut t0) = (0u64, Instant::now());
+        loop {
+            match out.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    win_bytes += n as u64;
+                    let mut st = lock(&stats);
+                    st.total_bytes = st.total_bytes.saturating_add(n as u64);
+                    if t0.elapsed() >= Duration::from_secs(1) {
+                        st.kbps = rate_kbps(win_bytes, t0.elapsed());
+                        (win_bytes, t0) = (0, Instant::now());
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Overall verdict for the health window: (text, level 0 ok / 1 warn / 2 bad).
+fn health_verdict(
+    st: &StreamStats,
+    stale: bool,
+    bad_dests: usize,
+    total_dests: usize,
+    audio_lost_blocks: u64,
+) -> (&'static str, u8) {
+    if stale {
+        ("● Waiting for encoder stats…", 1)
+    } else if total_dests > 0 && bad_dests >= total_dests {
+        ("✖ All destinations are reconnecting", 2)
+    } else if bad_dests > 0 {
+        ("⚠ Some destinations are reconnecting", 1)
+    } else if st.speed > 0.0 && st.speed < 0.95 {
+        (
+            "⚠ Encoder is too slow (speed < 1x) — lower resolution/fps or use a faster preset",
+            1,
+        )
+    } else if audio_lost_blocks > 0 {
+        ("⚠ Audio blocks were dropped", 1)
+    } else {
+        ("✔ Healthy", 0)
+    }
+}
+
 /// Bounded line reader for child stderr. Drains continuously so a chatty
 /// ffmpeg can never fill the pipe and deadlock.
-type LineHook = Box<dyn Fn(&str) + Send>;
+type LineHook = Box<dyn Fn(&str) -> bool + Send>;
 /// (name, ingest URL, last error time) per stream destination.
-type DestHealth = Arc<Mutex<Vec<(String, String, Option<Instant>)>>>;
+/// (name, ingest URL, last error time, error bursts seen = reconnects).
+type DestHealth = Arc<Mutex<Vec<(String, String, Option<Instant>, u32)>>>;
+
+/// v1.5.0: encoder-wide stats parsed from `ffmpeg -progress` (the tee muxer
+/// only reports totals, so per-destination data is limited to link state).
+#[derive(Default, Clone, Debug, PartialEq)]
+struct StreamStats {
+    kbps: f64,
+    fps: f64,
+    speed: f64,
+    drop_frames: u64,
+    dup_frames: u64,
+    total_bytes: u64,
+    /// Instant of the last `progress=` marker (encoder alive and reporting).
+    updated: Option<Instant>,
+}
+
+/// Parse one `key=value` line of `-progress` output. Returns true when the
+/// line belongs to the progress stream (so it is not logged as an error).
+fn parse_progress_line(line: &str, st: &mut StreamStats) -> bool {
+    let Some((k, v)) = line.split_once('=') else {
+        return false;
+    };
+    let v = v.trim();
+    let num = |x: &str| -> Option<f64> {
+        x.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '/')
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+    };
+    match k.trim() {
+        // Consumed but ignored: with tee these are N/A or 0; the stdout meter
+        // thread owns `kbps` and `total_bytes`.
+        "bitrate" | "total_size" => {}
+        "fps" => st.fps = num(v).unwrap_or(st.fps),
+        "speed" => st.speed = num(v).unwrap_or(st.speed),
+        "drop_frames" => st.drop_frames = v.parse().unwrap_or(st.drop_frames),
+        "dup_frames" => st.dup_frames = v.parse().unwrap_or(st.dup_frames),
+        "progress" => st.updated = Some(Instant::now()),
+        "frame" | "stream_0_0_q" | "out_time_us" | "out_time_ms" | "out_time" => {}
+        _ => return false,
+    }
+    true
+}
 
 fn spawn_stderr_drain(
     err: ChildStderr,
@@ -1184,8 +1774,10 @@ fn spawn_stderr_drain_hook(
                         if s.is_empty() {
                             continue;
                         }
-                        if let Some(h) = &hook {
-                            h(s);
+                        if let Some(h) = &hook
+                            && h(s)
+                        {
+                            continue; // consumed (e.g. -progress output)
                         }
                         *lock(&last) = truncate_chars(s, 300);
                         log.log(format!("[{tag}] {s}"));
@@ -1351,6 +1943,54 @@ fn capture_args(kind: &SourceKind, w: u32, h: u32, fps: u32) -> Result<Vec<Strin
                 device.clone()
             };
             p(&mut a, &["-i", &inp]);
+        }
+        SourceKind::Window { target, cursor } => {
+            let cur = if *cursor { "1" } else { "0" };
+            let fps_s = fps.to_string();
+            if target.trim().is_empty() {
+                return Err("no window selected".into());
+            }
+            if cfg!(windows) {
+                // gdigrab matches the exact window title; size follows the window.
+                let t = format!("title={}", target.trim());
+                p(
+                    &mut a,
+                    &[
+                        "-f",
+                        "gdigrab",
+                        "-framerate",
+                        &fps_s,
+                        "-draw_mouse",
+                        cur,
+                        "-i",
+                        &t,
+                    ],
+                );
+            } else if cfg!(target_os = "macos") {
+                return Err(
+                    "window capture is not supported on macOS (use a display region)".into(),
+                );
+            } else {
+                if !valid_x11_window_id(target) {
+                    return Err(format!("invalid X11 window id '{target}' (expected 0x…)"));
+                }
+                let disp = default_display_target();
+                p(
+                    &mut a,
+                    &[
+                        "-f",
+                        "x11grab",
+                        "-framerate",
+                        &fps_s,
+                        "-draw_mouse",
+                        cur,
+                        "-window_id",
+                        target.trim(),
+                        "-i",
+                        &disp,
+                    ],
+                );
+            }
         }
         SourceKind::Media { path, looping } => {
             if path.trim().is_empty() {
@@ -2159,6 +2799,10 @@ fn encoder_args(
         "-nostdin",
         "-nostats",
     ]);
+    if kind == OutKind::Stream {
+        // v1.5.0: machine-readable stats on stderr for the Stream Health panel.
+        p(&["-progress", "pipe:2"]);
+    }
     if kind == OutKind::Record {
         p(&["-n"]); // never overwrite an existing file
     }
@@ -2271,6 +2915,11 @@ fn encoder_args(
                         format!("[f=flv:flvflags=no_duration_filesize:onfail=ignore]{t}")
                     }
                 })
+                .chain(std::iter::once(
+                    // v1.5.0: byte meter. The tee muxer reports no bitrate, so one
+                    // extra MPEG-TS slave goes to stdout where a thread counts it.
+                    "[f=mpegts:onfail=ignore]pipe:1".to_string(),
+                ))
                 .collect::<Vec<_>>()
                 .join("|");
             p(&[
@@ -3747,6 +4396,8 @@ struct OutputSession {
     label: String,
     /// Stream only: (name, url, last error time) per destination.
     health: DestHealth,
+    /// v1.5.0: encoder stats from `-progress` (stream only).
+    stats: Arc<Mutex<StreamStats>>,
     /// Native audio: pipe-feeding thread, its ffmpeg URL, and the hub.
     audio_writer: Option<JoinHandle<()>>,
     audio_pipe: Option<String>,
@@ -3778,7 +4429,11 @@ impl OutputSession {
         let mut cmd = ffmpeg_cmd(&s.ffmpeg_path);
         cmd.args(&args)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(if kind == OutKind::Stream {
+                Stdio::piped() // byte meter (see encoder_args)
+            } else {
+                Stdio::null()
+            })
             .stderr(Stdio::piped());
         let mut child = cmd
             .spawn()
@@ -3793,19 +4448,31 @@ impl OutputSession {
         let health: DestHealth = Arc::new(Mutex::new(
             targets
                 .iter()
-                .map(|(n, u)| (n.clone(), u.clone(), None))
+                .map(|(n, u)| (n.clone(), u.clone(), None, 0))
                 .collect(),
         ));
+        let stats: Arc<Mutex<StreamStats>> = Arc::default();
+        if let Some(o) = child.stdout.take() {
+            spawn_meter(o, stats.clone());
+        }
         // Per-destination health: any ffmpeg error line naming a destination's
         // URL marks it as reconnecting for the next 10 s.
         let hook: Option<LineHook> = (kind == OutKind::Stream).then(|| {
-            let h = health.clone();
+            let (h, st) = (health.clone(), stats.clone());
             Box::new(move |line: &str| {
+                if parse_progress_line(line, &mut lock(&st)) {
+                    return true;
+                }
                 for d in lock(&h).iter_mut() {
                     if line.contains(d.1.as_str()) {
+                        // A new burst (>3 s after the previous error) = one reconnect.
+                        if d.2.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
+                            d.3 = d.3.saturating_add(1);
+                        }
                         d.2 = Some(Instant::now());
                     }
                 }
+                false
             }) as LineHook
         });
         let drain = child.stderr.take().and_then(|e| {
@@ -3823,6 +4490,7 @@ impl OutputSession {
             last_err,
             label,
             health,
+            stats,
             audio_writer: None,
             audio_pipe: pipe_name,
             _hub: hub.clone(),
@@ -3858,7 +4526,7 @@ impl OutputSession {
     fn health_summary(&self) -> String {
         lock(&self.health)
             .iter()
-            .map(|(n, _, t)| {
+            .map(|(n, _, t, _)| {
                 let bad = t
                     .map(|t| t.elapsed() < Duration::from_secs(10))
                     .unwrap_or(false);
@@ -3866,6 +4534,79 @@ impl OutputSession {
             })
             .collect::<Vec<_>>()
             .join(", ")
+    }
+
+    /// v1.5.0: multi-line report for the Stream Health window.
+    fn health_report(&self, target_kbps: u32) -> String {
+        let st = lock(&self.stats).clone();
+        let dests = lock(&self.health).clone();
+        let bad: Vec<bool> = dests
+            .iter()
+            .map(|d| d.2.is_some_and(|t| t.elapsed() < Duration::from_secs(10)))
+            .collect();
+        let (verdict, _) = health_verdict(
+            &st,
+            st.updated
+                .is_none_or(|t| t.elapsed() > Duration::from_secs(5)),
+            bad.iter().filter(|b| **b).count(),
+            dests.len(),
+            self.audio_drops
+                .as_ref()
+                .map(|d| d.load(Relaxed))
+                .unwrap_or(0),
+        );
+        let mut o = format!("Status        {verdict}\n");
+        o += &format!("Uptime        {}\n\n", fmt_dur(self.started.elapsed()));
+        o += &format!(
+            "Bitrate       {:.0} kbps muxed  (target {} kbps video)\n",
+            st.kbps, target_kbps
+        );
+        o += &format!(
+            "Frame rate    {:.1} fps   encode speed {:.2}x\n",
+            st.fps, st.speed
+        );
+        o += &format!(
+            "Frames        dropped {}   duplicated {}\n",
+            st.drop_frames, st.dup_frames
+        );
+        o += &format!(
+            "Sent          {:.1} MB\n",
+            st.total_bytes as f64 / 1_048_576.0
+        );
+        match self.audio_drops.as_ref().map(|d| d.load(Relaxed)) {
+            Some(n) if n > 0 => o += &format!("Audio         lost {} ms\n", n * 10),
+            Some(_) => o += "Audio         ok\n",
+            None => o += "Audio         silent track (no device)\n",
+        }
+        o += "\nDestinations\n";
+        for (d, b) in dests.iter().zip(&bad) {
+            let last =
+                d.2.map(|t| format!("  last error {}s ago", t.elapsed().as_secs()))
+                    .unwrap_or_default();
+            o += &format!(
+                "  {:<14}{}  reconnects {}{}\n",
+                truncate_chars(&d.0, 13),
+                if *b {
+                    "⟳ reconnecting"
+                } else {
+                    "✓ connected   "
+                },
+                d.3,
+                last
+            );
+        }
+        o += "\nBitrate is the encoder's total output (video + audio, TS-muxed), measured\nlocally; speed 1.00x = real time. ffmpeg's tee muxer gives no per-destination\nthroughput, so each destination shows link state and reconnect count only.\n";
+        o
+    }
+
+    /// Short status-bar text, e.g. "2480 kbps".
+    fn kbps_note(&self) -> String {
+        let k = lock(&self.stats).kbps;
+        if k > 0.0 {
+            format!("  {:.0} kbps", k)
+        } else {
+            String::new()
+        }
     }
 
     /// v1.3.2: status-bar suffix when this output has lost audio.
@@ -4159,6 +4900,13 @@ enum Msg {
     Settings,
     Destinations,
     AudioMixer,
+    /// v1.5.0: Stream Health window.
+    Health,
+    /// v1.5.0: Global Hotkeys dialog / a hotkey fired.
+    Hotkeys,
+    Hot(HotAction),
+    /// v1.5.0: first-run / Help → Setup Wizard.
+    Wizard,
     SaveProfile,
     SaveProfileAs,
     LoadProfile,
@@ -4456,6 +5204,18 @@ fn build_ui(
         Shortcut::Ctrl | 'm',
         Msg::AudioMixer,
     );
+    add(
+        &mut mb,
+        "&Controls/Stream &Health…",
+        Shortcut::Ctrl | 'h',
+        Msg::Health,
+    );
+    add(
+        &mut mb,
+        "&Controls/Global &Hotkeys…",
+        Shortcut::None,
+        Msg::Hotkeys,
+    );
     // v1.4.0: keyboard-first workflow.
     add(
         &mut mb,
@@ -4479,6 +5239,7 @@ fn build_ui(
             move |_| q.send(Msg::SceneGoto(n)),
         );
     }
+    add(&mut mb, "&Help/&Setup Wizard…", Shortcut::None, Msg::Wizard);
     add(&mut mb, "&Help/&About", Shortcut::None, Msg::About);
     main.fixed(&mb, 26);
 
@@ -4926,6 +5687,121 @@ fn fill_choice(c: &mut Choice, items: &[(String, String)]) {
     }
 }
 
+type Rect4 = (i32, i32, i32, i32);
+type DragPts = ((i32, i32), (i32, i32));
+
+/// Normalised rectangle (x, y, w, h) from two drag corners. Pure.
+fn drag_rect(a: (i32, i32), b: (i32, i32)) -> (i32, i32, i32, i32) {
+    (
+        a.0.min(b.0),
+        a.1.min(b.1),
+        (a.0 - b.0).abs(),
+        (a.1 - b.1).abs(),
+    )
+}
+
+/// Full-desktop translucent overlay: drag to choose a capture area (Esc =
+/// cancel). Returns (x, y, w, h) in physical pixels, or None.
+fn pick_region() -> Option<(i32, i32, i32, i32)> {
+    let n = app::screen_count().max(1);
+    let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for i in 0..n {
+        let (x, y, w, h) = app::screen_xywh(i);
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x + w);
+        y1 = y1.max(y + h);
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let mut win = Window::new(x0, y0, x1 - x0, y1 - y0, None);
+    win.set_border(false);
+    win.set_color(Color::Black);
+    win.set_opacity(0.35);
+    win.set_cursor(fltk::enums::Cursor::Cross);
+    // (start, current) in root coordinates; done flag: 1 ok, 2 cancel.
+    let sel: Rc<Cell<Option<DragPts>>> = Rc::new(Cell::new(None));
+    let done = Rc::new(Cell::new(0));
+    {
+        let sel = sel.clone();
+        win.draw(move |w| {
+            draw::draw_rect_fill(w.x(), w.y(), w.w(), w.h(), Color::Black);
+            draw::set_draw_color(Color::from_rgb(235, 235, 240));
+            draw::set_font(Font::HelveticaBold, 18);
+            draw::draw_text2(
+                "Drag to choose the capture area  ·  Esc cancels",
+                0,
+                24,
+                w.w(),
+                28,
+                Align::Center,
+            );
+            if let Some((a, b)) = sel.get() {
+                let (x, y, ww, hh) = drag_rect(a, b);
+                let (lx, ly) = (x - w.x(), y - w.y());
+                draw::draw_rect_fill(lx, ly, ww, hh, Color::from_rgb(60, 60, 70));
+                draw::set_draw_color(Color::from_rgb(255, 220, 60));
+                draw::draw_rect(lx, ly, ww.max(1), hh.max(1));
+                draw::set_font(Font::HelveticaBold, 16);
+                draw::draw_text2(
+                    &format!("{ww} x {hh}"),
+                    lx,
+                    (ly - 24).max(0),
+                    120,
+                    22,
+                    Align::Left,
+                );
+            }
+        });
+    }
+    {
+        let (sel, done) = (sel.clone(), done.clone());
+        win.handle(move |w, ev| match ev {
+            Event::Push => {
+                let p = (app::event_x_root(), app::event_y_root());
+                sel.set(Some((p, p)));
+                true
+            }
+            Event::Drag => {
+                if let Some((a, _)) = sel.get() {
+                    sel.set(Some((a, (app::event_x_root(), app::event_y_root()))));
+                    w.redraw();
+                }
+                true
+            }
+            Event::Released => {
+                done.set(1);
+                true
+            }
+            Event::KeyDown | Event::Shortcut if app::event_key() == Key::Escape => {
+                done.set(2);
+                true
+            }
+            _ => false,
+        });
+    }
+    win.end();
+    // Modal so it still gets pointer events when opened from a modal dialog.
+    win.make_modal(true);
+    win.show();
+    let _ = win.take_focus();
+    let t0 = Instant::now();
+    while win.shown() && done.get() == 0 && t0.elapsed() < Duration::from_secs(120) {
+        app::wait();
+    }
+    win.hide();
+    if done.get() != 1 {
+        return None;
+    }
+    let ((ax, ay), (bx, by)) = sel.get()?;
+    let (x, y, w, h) = drag_rect((ax, ay), (bx, by));
+    let sc = app::screen_scale(app::screen_num(x, y).max(0)).max(0.1) as f64;
+    let f = |v: i32| (v as f64 * sc).round() as i32;
+    let (x, y, w, h) = (f(x), f(y), f(w) & !1, f(h) & !1);
+    (w >= 8 && h >= 8).then_some((x, y, w, h))
+}
+
 /// Add/Edit source dialog. Returns (name, kind) on OK.
 fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, SourceKind)> {
     let mut win = Window::default()
@@ -4938,12 +5814,16 @@ fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, Source
         });
     let mut name = Input::new(170, 14, 390, 26, "Name:");
     let mut kind = Choice::new(170, 48, 390, 26, "Type:");
-    kind.add_choice("Display Capture|Webcam \\/ Video Device|Media File|Image|Color");
+    kind.add_choice(
+        "Display Capture|Webcam \\/ Video Device|Media File|Image|Color|Window Capture",
+    );
     let mut target = Input::new(170, 82, 290, 26, "Display / Device / Path:");
     let mut browse = Button::new(466, 82, 94, 26, "Browse…");
     let mut detected = Choice::new(170, 116, 290, 26, "Detected:");
     let mut detect_btn = Button::new(466, 116, 94, 26, "Detect");
-    let mut monitor = Choice::new(170, 150, 390, 26, "Monitor:");
+    let mut monitor = Choice::new(170, 150, 290, 26, "Monitor:");
+    let mut pick_btn = Button::new(466, 150, 94, 26, "Drag area…");
+    pick_btn.set_tooltip("Drag a rectangle on screen to fill in X / Y / W / H");
     let mut rx = IntInput::new(170, 184, 80, 26, "Region X / Y / W / H:");
     let mut ry = IntInput::new(256, 184, 80, 26, None);
     let mut rw = IntInput::new(342, 184, 100, 26, None);
@@ -5034,6 +5914,13 @@ fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, Source
                 }
                 SourceKind::Image { path } => target.set_value(path),
                 SourceKind::Color { r, g, b } => color.set((*r, *g, *b)),
+                SourceKind::Window {
+                    target: t,
+                    cursor: c,
+                } => {
+                    target.set_value(t);
+                    cursor.set_checked(*c);
+                }
             }
         }
         None => {
@@ -5100,12 +5987,15 @@ fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, Source
     }
     {
         let (kind, mut detected, items) = (kind.clone(), detected.clone(), detected_items.clone());
+        let mut target = target.clone();
         let ff = st.ffmpeg_path.clone();
         detect_btn.set_callback(move |_| {
             draw::set_cursor(fltk::enums::Cursor::Wait);
             app::flush();
             let list = if kind.value() == 1 {
                 detect_video_devices(&ff)
+            } else if kind.value() == 5 {
+                detect_windows()
             } else {
                 vec![]
             };
@@ -5115,8 +6005,29 @@ fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, Source
                 dialog::message_default("No devices detected for this source type.");
             } else {
                 detected.set_value(0);
+                // v1.5.0: use the first hit right away; pick another to change it.
+                if let Some((v, _)) = list.first() {
+                    target.set_value(v);
+                }
             }
             *items.borrow_mut() = list;
+        });
+    }
+    {
+        let (mut rx, mut ry, mut rw, mut rh, mut w) =
+            (rx.clone(), ry.clone(), rw.clone(), rh.clone(), win.clone());
+        pick_btn.set_callback(move |_| {
+            w.iconize(); // get the dialog out of the way of the area picker
+            app::flush();
+            thread::sleep(Duration::from_millis(250));
+            let r = pick_region();
+            w.show();
+            if let Some((x, y, ww, hh)) = r {
+                rx.set_value(&x.to_string());
+                ry.set_value(&y.to_string());
+                rw.set_value(&ww.to_string());
+                rh.set_value(&hh.to_string());
+            }
         });
     }
     {
@@ -5145,8 +6056,16 @@ fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, Source
         });
     }
 
-    let names = ["Display Capture", "Webcam", "Media", "Image", "Color"];
+    let names = [
+        "Display Capture",
+        "Webcam",
+        "Media",
+        "Image",
+        "Color",
+        "Window Capture",
+    ];
     let update = |k: i32,
+                  pick_btn: &mut Button,
                   target: &mut Input,
                   browse: &mut Button,
                   detected: &mut Choice,
@@ -5162,13 +6081,14 @@ fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, Source
         let on = |w: &mut dyn WidgetExt, b: bool| if b { w.activate() } else { w.deactivate() };
         on(target, k != 4);
         on(browse, k == 2 || k == 3);
-        on(detected, k == 1);
-        on(detect_btn, k == 1);
+        on(detected, k == 1 || k == 5);
+        on(detect_btn, k == 1 || k == 5);
         on(monitor, k == 0);
+        on(pick_btn, k == 0);
         for r in reg.iter_mut() {
             on(*r, k == 0);
         }
-        on(cursor, k == 0);
+        on(cursor, k == 0 || k == 5);
         on(looping, k == 2);
         on(wsize, k == 1);
         on(wfps, k == 1);
@@ -5180,6 +6100,8 @@ fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, Source
             1 => "Device path (/dev/video0), DirectShow name or AVFoundation index. Press Detect to list devices. Size/FPS blank or 0 = driver default.",
             2 => "Any file ffmpeg can decode. Plays in real time; audio of media files is not mixed (use desktop audio).",
             3 => "PNG/JPEG/etc. Transparency is preserved.",
+            5 if cfg!(windows) => "Press Detect and pick a window (exact title is matched). Keep it open and not minimised (a minimised window captures black). Use 1:1 after resizing the window.",
+            5 => "Press Detect and pick a window (X11 id). The window must stay visible and unobscured (x11grab reads screen pixels); not for pure-Wayland apps.",
             _ => "Solid colour fill. Combine with opacity for tints.",
         });
     };
@@ -5205,12 +6127,13 @@ fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, Source
                         });
                     }
                     if names.contains(&name.value().as_str()) {
-                        name.set_value(names[k.clamp(0, 4) as usize]);
+                        name.set_value(names[k.clamp(0, 5) as usize]);
                     }
                 }
                 let (mut a, mut b, mut c, mut d) = (rx.clone(), ry.clone(), rw.clone(), rh.clone());
                 update(
                     k,
+                    &mut pick_btn,
                     &mut target,
                     &mut browse,
                     &mut detected,
@@ -5275,6 +6198,14 @@ fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, Source
             }),
             3 if t.is_empty() => Err("Choose an image file.".into()),
             3 => Ok(SourceKind::Image { path: t }),
+            5 if t.is_empty() => Err("Press Detect and choose a window.".into()),
+            5 if !cfg!(windows) && !valid_x11_window_id(&t) => {
+                Err("Window id must look like 0x1c00007 (use Detect).".into())
+            }
+            5 => Ok(SourceKind::Window {
+                target: t,
+                cursor: cursor.is_checked(),
+            }),
             _ => {
                 let (r, g, b) = color.get();
                 Ok(SourceKind::Color { r, g, b })
@@ -5323,6 +6254,481 @@ fn dest_line(d: &Destination) -> String {
 }
 
 /// Manage the multistream destination list. Returns the edited list on OK.
+/// Global Hotkeys dialog. Returns (enabled, bindings) on OK.
+fn hotkeys_dialog(cur: &Settings) -> Option<(bool, Vec<Hotkey>)> {
+    let mut win = Window::default()
+        .with_size(640, 430)
+        .center_screen()
+        .with_label("Global Hotkeys");
+    let on = CheckButton::new(
+        15,
+        10,
+        610,
+        26,
+        "Enable system-wide hotkeys (work while a game or another app has focus)",
+    );
+    on.clone().set_checked(cur.hotkeys_on);
+    let mut note = Frame::new(15, 38, 610, 36, None);
+    note.set_label(if cfg!(windows) {
+        "Use modifier + key, e.g. Ctrl+Alt+R, Ctrl+Shift+F5, Alt+Right. Leave blank to unbind."
+    } else {
+        "System-wide hotkeys are only available on Windows; bindings are still saved in the profile."
+    });
+    note.set_align(Align::Left | Align::Inside | Align::Wrap);
+    note.set_label_size(12);
+    let mut rows: Vec<(String, Input)> = vec![];
+    // Column 1: the five global actions; column 2: scenes 1-9.
+    for (i, id) in HOT_IDS.iter().enumerate() {
+        let (lx, ix, y) = if i < 5 {
+            (15, 170, 84 + i as i32 * 34)
+        } else {
+            (330, 470, 84 + (i as i32 - 5) * 26)
+        };
+        let mut lab = Frame::new(lx, y, 150, 24, None);
+        lab.set_label(&hot_label(id));
+        lab.set_align(Align::Left | Align::Inside);
+        lab.set_label_size(12);
+        let mut inp = Input::new(ix, y, 150, 24, None);
+        let k = cur
+            .hotkeys
+            .iter()
+            .find(|h| h.action == *id)
+            .map(|h| h.keys.clone())
+            .unwrap_or_default();
+        inp.set_value(&k);
+        rows.push((id.to_string(), inp));
+    }
+    let mut status = Frame::new(15, 330, 610, 40, None);
+    status.set_align(Align::Left | Align::Inside | Align::Wrap);
+    status.set_label_size(12);
+    let mut reset = Button::new(15, 385, 130, 30, "Reset defaults");
+    let mut ok = Button::new(435, 385, 90, 30, "OK");
+    let mut cancel = Button::new(535, 385, 90, 30, "Cancel");
+    win.end();
+    let result = Rc::new(Cell::new(0));
+    {
+        let mut ins: Vec<Input> = rows.iter().map(|r| r.1.clone()).collect();
+        reset.set_callback(move |_| {
+            for (i, inp) in ins.iter_mut().enumerate() {
+                inp.set_value(default_hotkey(HOT_IDS[i]));
+            }
+        });
+    }
+    {
+        let (r, mut w) = (result.clone(), win.clone());
+        cancel.set_callback(move |_| {
+            r.set(2);
+            w.hide();
+        });
+    }
+    let (r, mut w) = (result.clone(), win.clone());
+    ok.set_callback(move |_| {
+        r.set(1);
+        w.hide();
+    });
+    loop {
+        result.set(0);
+        modal_run(&mut win);
+        if result.get() != 1 {
+            return None;
+        }
+        let list: Vec<Hotkey> = rows
+            .iter()
+            .map(|(id, inp)| Hotkey {
+                action: id.clone(),
+                keys: inp.value().trim().to_string(),
+            })
+            .collect();
+        let bad = list.iter().filter(|h| !h.keys.is_empty()).find_map(|h| {
+            parse_hotkey(&h.keys)
+                .err()
+                .map(|e| format!("{}: {e}", hot_label(&h.action)))
+        });
+        if let Some(e) = bad {
+            status.set_label(&format!("Fix this binding — {e}"));
+            status.redraw();
+            continue;
+        }
+        let conf = hotkey_conflicts(&list);
+        if let Some((a, b)) = conf.first() {
+            status.set_label(&format!(
+                "Same combination used twice: “{}” and “{}”.",
+                hot_label(a),
+                hot_label(b)
+            ));
+            status.redraw();
+            continue;
+        }
+        return Some((on.is_checked(), list));
+    }
+}
+
+/// What the first-run wizard collected.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct WizardChoices {
+    /// Capture area in physical pixels (x, y, w, h).
+    rect: (i32, i32, i32, i32),
+    mic: String,
+    desktop: String,
+    /// Service id ("kick", "rumble", …) or "" to skip streaming.
+    service: String,
+    url: String,
+    key: String,
+}
+
+/// Apply wizard answers to a profile. Pure (no UI), unit-tested.
+/// * video: points the first Display source of the current scene at `rect`
+///   (adds one when the scene has none);
+/// * audio: sets the mic / desktop device names;
+/// * stream: adds (or replaces the same-service) destination after
+///   validating it exactly like the Destinations dialog does.
+fn wizard_apply(prof: &mut Profile, c: &WizardChoices) -> Result<(), String> {
+    let (x, y, w, h) = c.rect;
+    if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
+        return Err("Capture area must be between 1 and 16384 pixels.".into());
+    }
+    let dest = if c.service.is_empty() {
+        None
+    } else {
+        let info = service_info(&c.service);
+        let d = Destination {
+            name: info.label.into(),
+            service: info.id.into(),
+            url: if c.url.trim().is_empty() {
+                info.url.into()
+            } else {
+                c.url.trim().to_string()
+            },
+            key: c.key.trim().to_string(),
+            enabled: true,
+        };
+        dest_target(&d)?; // same validation as the Destinations dialog
+        Some(d)
+    };
+    let cw = prof.settings.canvas_w as i32;
+    let ch = prof.settings.canvas_h as i32;
+    let (fx, fy, fw, fh) = fit_rect(w as u32, h as u32, cw, ch);
+    let kind = SourceKind::Display {
+        target: default_display_target(),
+        x,
+        y,
+        w: w as u32,
+        h: h as u32,
+        cursor: true,
+    };
+    let next_id = prof
+        .scenes
+        .iter()
+        .flat_map(|sc| sc.sources.iter().map(|s| s.id))
+        .max()
+        .unwrap_or(0)
+        + 1;
+    if prof.scenes.is_empty() {
+        return Err("profile has no scene".into());
+    }
+    let cur = prof.current.min(prof.scenes.len() - 1);
+    let scene = &mut prof.scenes[cur];
+    match scene
+        .sources
+        .iter_mut()
+        .find(|s| matches!(s.kind, SourceKind::Display { .. }))
+    {
+        Some(src) => {
+            src.kind = kind;
+            (src.x, src.y, src.w, src.h) = (fx, fy, fw.max(2) as u32, fh.max(2) as u32);
+            src.visible = true;
+        }
+        None => scene.sources.push(Source {
+            id: next_id,
+            name: "Display Capture".into(),
+            kind,
+            visible: true,
+            x: fx,
+            y: fy,
+            w: fw.max(2) as u32,
+            h: fh.max(2) as u32,
+            opacity: 100,
+        }),
+    }
+    prof.settings.mic_device = c.mic.clone();
+    prof.settings.desktop_device = c.desktop.clone();
+    if let Some(d) = dest {
+        prof.settings
+            .destinations
+            .retain(|e| e.service != d.service);
+        prof.settings.destinations.push(d);
+    }
+    Ok(())
+}
+
+/// Three-step first-run wizard: 1 screen/area, 2 microphone + desktop
+/// audio, 3 stream destination. Returns the answers on Finish.
+fn wizard_dialog(st: &Settings, ff: &FfInfo) -> Option<WizardChoices> {
+    let mut win = Window::default()
+        .with_size(620, 400)
+        .center_screen()
+        .with_label("Welcome to LiteCast Studio — quick setup");
+    let mut title = Frame::new(20, 12, 580, 28, None);
+    title.set_label_font(Font::HelveticaBold);
+    title.set_label_size(16);
+    title.set_align(Align::Left | Align::Inside);
+
+    // Page 1 ---------------------------------------------------------------
+    let g1 = Group::new(0, 48, 620, 290, None);
+    let mut t1 = Frame::new(
+        20,
+        56,
+        580,
+        44,
+        "Choose what viewers will see. You can add webcams, windows and images later with + under Sources.",
+    );
+    t1.set_align(Align::Left | Align::Inside | Align::Wrap);
+    t1.set_label_size(12);
+    let mut screen = Choice::new(170, 112, 430, 26, "Capture:");
+    let mut drag = Button::new(170, 150, 150, 28, "Drag custom area…");
+    let mut custom_lbl = Frame::new(330, 150, 270, 28, None);
+    custom_lbl.set_align(Align::Left | Align::Inside);
+    custom_lbl.set_label_size(12);
+    g1.end();
+
+    // Page 2 ---------------------------------------------------------------
+    let g2 = Group::new(0, 48, 620, 290, None);
+    let mut t2 = Frame::new(
+        20,
+        56,
+        580,
+        44,
+        "Pick your microphone and the device that carries your desktop / game sound. Levels are balanced automatically.",
+    );
+    t2.set_align(Align::Left | Align::Inside | Align::Wrap);
+    t2.set_label_size(12);
+    let mut mic = Choice::new(170, 112, 430, 26, "Microphone:");
+    let mut desk = Choice::new(170, 150, 430, 26, "Desktop audio:");
+    g2.end();
+
+    // Page 3 ---------------------------------------------------------------
+    let g3 = Group::new(0, 48, 620, 290, None);
+    let mut t3 = Frame::new(
+        20,
+        56,
+        580,
+        30,
+        "Where do you want to go live? You can add more destinations later (Ctrl+D).",
+    );
+    t3.set_align(Align::Left | Align::Inside | Align::Wrap);
+    t3.set_label_size(12);
+    let mut svc = Choice::new(170, 96, 430, 26, "Service:");
+    let mut url = Input::new(170, 130, 430, 26, "Server URL:");
+    let mut key = SecretInput::new(170, 164, 430, 26, "Stream key:");
+    let mut hint = Frame::new(20, 200, 580, 130, None);
+    hint.set_align(Align::Left | Align::Inside | Align::Wrap | Align::Top);
+    hint.set_label_size(12);
+    g3.end();
+
+    let mut back = Button::new(310, 355, 90, 30, "Back");
+    let mut next = Button::new(410, 355, 90, 30, "Next");
+    let mut cancel = Button::new(510, 355, 90, 30, "Skip");
+    let mut dots = Frame::new(20, 360, 200, 22, None);
+    dots.set_align(Align::Left | Align::Inside);
+    dots.set_label_size(12);
+    win.end();
+
+    // Page 1 data
+    let screens = screens_px();
+    let mut areas: Vec<(String, (i32, i32, i32, i32))> = screens
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, y, w, h))| {
+            (
+                format!("Screen {}: {w}x{h} at {x},{y}", i + 1),
+                (x, y, w, h),
+            )
+        })
+        .collect();
+    if screens.len() > 1 {
+        let (a, b, c, d) = screens.iter().fold(
+            (i32::MAX, i32::MAX, i32::MIN, i32::MIN),
+            |(a, b, c, d), &(x, y, w, h)| (a.min(x), b.min(y), c.max(x + w), d.max(y + h)),
+        );
+        areas.push((
+            format!("All screens: {}x{}", c - a, d - b),
+            (a, b, c - a, d - b),
+        ));
+    }
+    if areas.is_empty() {
+        let (x, y, w, h) = primary_screen_px();
+        areas.push((format!("Screen 1: {w}x{h} at {x},{y}"), (x, y, w, h)));
+    }
+    let custom: Rc<Cell<Option<Rect4>>> = Rc::new(Cell::new(None));
+    let items: Vec<(String, String)> = areas.iter().map(|a| (a.0.clone(), a.0.clone())).collect();
+    fill_choice(&mut screen, &items);
+    screen.set_value(0);
+
+    // Page 2 data (detection can take a second: show the wait cursor)
+    draw::set_cursor(fltk::enums::Cursor::Wait);
+    app::flush();
+    let mut devs = detect_audio_devices(&st.audio_api, &st.ffmpeg_path);
+    draw::set_cursor(fltk::enums::Cursor::Default);
+    devs.insert(0, (String::new(), "(none)".into()));
+    fill_choice(&mut mic, &devs);
+    fill_choice(&mut desk, &devs);
+    let pos = |v: &str| devs.iter().position(|d| d.0 == v).unwrap_or(0) as i32;
+    mic.set_value(pos(&st.mic_device));
+    desk.set_value(pos(&st.desktop_device));
+
+    // Page 3 data
+    let mut svc_items: Vec<(String, String)> = SERVICES
+        .iter()
+        .map(|s| (s.id.to_string(), s.label.to_string()))
+        .collect();
+    svc_items.push((String::new(), "Skip — record only".into()));
+    fill_choice(&mut svc, &svc_items);
+    svc.set_value(0);
+
+    let page = Rc::new(Cell::new(0usize));
+    let act = Rc::new(Cell::new(0u8)); // 1 back, 2 next, 3 skip
+    for (b, code) in [(&mut back, 1u8), (&mut next, 2), (&mut cancel, 3)] {
+        let a = act.clone();
+        b.set_callback(move |_| a.set(code));
+    }
+    {
+        let (custom, mut lbl, mut screen, areas_n) = (
+            custom.clone(),
+            custom_lbl.clone(),
+            screen.clone(),
+            areas.len() as i32,
+        );
+        let mut w = win.clone();
+        drag.set_callback(move |_| {
+            w.iconize();
+            app::flush();
+            thread::sleep(Duration::from_millis(250));
+            let r = pick_region();
+            w.show();
+            if let Some((x, y, ww, hh)) = r {
+                custom.set(Some((x, y, ww, hh)));
+                lbl.set_label(&format!("Custom area: {ww}x{hh} at {x},{y}"));
+                lbl.redraw();
+                screen.set_value(areas_n); // beyond the list = "custom"
+            }
+        });
+    }
+    let mut show_page = {
+        let (mut g1, mut g2, mut g3) = (g1.clone(), g2.clone(), g3.clone());
+        let (mut back, mut next, mut title, mut dots) =
+            (back.clone(), next.clone(), title.clone(), dots.clone());
+        move |p: usize| {
+            for (i, g) in [&mut g1, &mut g2, &mut g3].into_iter().enumerate() {
+                if i == p {
+                    g.show();
+                } else {
+                    g.hide();
+                }
+            }
+            title.set_label(["1 of 3 — Screen", "2 of 3 — Audio", "3 of 3 — Go live"][p]);
+            dots.set_label(["● ○ ○", "○ ● ○", "○ ○ ●"][p]);
+            next.set_label(if p == 2 { "Finish" } else { "Next" });
+            if p == 0 {
+                back.deactivate();
+            } else {
+                back.activate();
+            }
+        }
+    };
+    show_page(0);
+    let mut last_svc = -1;
+    win.make_modal(true);
+    win.show();
+    let mut out: Option<WizardChoices> = None;
+    while win.shown() {
+        app::wait();
+        // Service changes refill the URL + hint.
+        let k = svc.value();
+        if k != last_svc && k >= 0 {
+            last_svc = k;
+            match SERVICES.get(k as usize) {
+                Some(info) => {
+                    url.set_value(info.url);
+                    url.activate();
+                    key.activate();
+                    hint.set_label(&label_escape(info.hint));
+                }
+                None => {
+                    url.set_value("");
+                    url.deactivate();
+                    key.deactivate();
+                    hint.set_label("No problem — you can still record to a file. Add a destination any time in Controls → Stream Destinations.");
+                }
+            }
+        }
+        match act.replace(0) {
+            1 if page.get() > 0 => {
+                page.set(page.get() - 1);
+                show_page(page.get());
+            }
+            2 if page.get() < 2 => {
+                page.set(page.get() + 1);
+                show_page(page.get());
+            }
+            2 => {
+                let sel = screen.value().max(0) as usize;
+                let rect = if sel >= areas.len() {
+                    custom.get().unwrap_or(areas[0].1)
+                } else {
+                    areas[sel].1
+                };
+                let svc_id = svc_items
+                    .get(svc.value().max(0) as usize)
+                    .map(|s| s.0.clone())
+                    .unwrap_or_default();
+                let c = WizardChoices {
+                    rect,
+                    mic: devs
+                        .get(mic.value().max(0) as usize)
+                        .map(|d| d.0.clone())
+                        .unwrap_or_default(),
+                    desktop: devs
+                        .get(desk.value().max(0) as usize)
+                        .map(|d| d.0.clone())
+                        .unwrap_or_default(),
+                    service: svc_id.clone(),
+                    url: url.value(),
+                    key: key.value(),
+                };
+                // Validate the destination now so mistakes show here, not later.
+                let bad = if svc_id.is_empty() {
+                    None
+                } else {
+                    let info = service_info(&svc_id);
+                    let d = Destination {
+                        name: info.label.into(),
+                        service: info.id.into(),
+                        url: if c.url.trim().is_empty() {
+                            info.url.into()
+                        } else {
+                            c.url.trim().to_string()
+                        },
+                        key: c.key.trim().to_string(),
+                        enabled: true,
+                    };
+                    dest_target(&d).err()
+                };
+                match bad {
+                    Some(e) => dialog::alert_default(&e),
+                    None => {
+                        out = Some(c);
+                        win.hide();
+                    }
+                }
+            }
+            3 => win.hide(),
+            _ => {}
+        }
+    }
+    let _ = ff;
+    out
+}
+
 fn destinations_dialog(cur: &[Destination], ff: &FfInfo) -> Option<Vec<Destination>> {
     let list = Rc::new(RefCell::new(cur.to_vec()));
     let mut win = Window::default()
@@ -6147,6 +7553,8 @@ struct AppState {
     dsp: Arc<Mutex<AudioDsp>>,
     /// Latest VU snapshot from the mixer, drawn by the meter widget.
     meters: Arc<Mutex<Meters>>,
+    /// v1.5.0: lazily built Stream Health window (non-modal) and its text.
+    health_win: Option<(Window, TextBuffer)>,
 }
 
 impl AppState {
@@ -6577,7 +7985,58 @@ impl AppState {
     }
 
     // --- periodic --------------------------------------------------------------
+    /// Register the global hotkeys and tell the user (once per call) when the
+    /// platform cannot do it.
+    fn apply_hotkeys(&mut self, announce: bool) {
+        hotkeys_apply(&self.prof.settings);
+        if announce && !cfg!(windows) && self.prof.settings.hotkeys_on {
+            self.log
+                .log("[hotkeys] system-wide hotkeys are Windows-only; menu shortcuts still work");
+        }
+    }
+
+    /// v1.5.0: open (or refresh) the non-modal Stream Health window.
+    fn show_health(&mut self) {
+        if self.health_win.is_none() {
+            let win = Window::default()
+                .with_size(560, 340)
+                .with_label("Stream Health");
+            let buf = TextBuffer::default();
+            let mut td = TextDisplay::new(8, 8, 544, 324, None);
+            td.set_buffer(buf.clone());
+            td.set_text_font(Font::Courier);
+            td.set_text_size(13);
+            td.set_text_color(Pal::log_text());
+            td.wrap_mode(fltk::text::WrapMode::AtBounds, 0);
+            win.end();
+            win.resizable(&td);
+            self.health_win = Some((win, buf));
+        }
+        if let Some((w, _)) = self.health_win.as_mut() {
+            w.show();
+        }
+        self.refresh_health();
+    }
+
+    fn refresh_health(&mut self) {
+        let kbps = self.prof.settings.video_kbps;
+        let text = match &self.stream {
+            Some(r) => r.health_report(kbps),
+            None if self.stream_retry.is_some() => {
+                "Stream dropped — waiting to reconnect (see the status bar).\n".to_string()
+            }
+            None => "Not streaming.\nStart a stream (Ctrl+L) to see live bitrate, dropped frames\nand per-destination link state here.\n".to_string(),
+        };
+        if let Some((w, buf)) = self.health_win.as_mut()
+            && w.shown()
+            && buf.text() != text
+        {
+            buf.set_text(&text);
+        }
+    }
+
     fn tick(&mut self) {
+        self.refresh_health();
         // Request preview size matching the widget.
         let s = &self.prof.settings;
         let (_, _, pw, ph) = fit_rect(
@@ -6783,9 +8242,10 @@ impl AppState {
         if let Some(r) = &self.stream {
             pills.push((
                 format!(
-                    "● LIVE {}  {}{}",
+                    "● LIVE {}  {}{}{}",
                     fmt_dur(r.started.elapsed()),
                     r.health_summary(),
+                    r.kbps_note(),
                     r.drop_note()
                 ),
                 1,
@@ -6968,6 +8428,9 @@ impl AppState {
                     let (cw, ch) = (st.canvas_w, st.canvas_h);
                     let (x, y, w, h) = match &kind {
                         SourceKind::Display { w, h, .. } => fit_rect(*w, *h, cw as i32, ch as i32),
+                        SourceKind::Window { target, .. } => window_native_size(target)
+                            .map(|(w, h)| fit_rect(w, h, cw as i32, ch as i32))
+                            .unwrap_or((0, 0, cw as i32, ch as i32)),
                         SourceKind::Webcam { size, .. } => {
                             let (sw, sh) = parse_size(size).unwrap_or((16, 9));
                             let tw = (cw as i32 / 4).max(2);
@@ -7099,6 +8562,9 @@ impl AppState {
                     Msg::PropsFill => {
                         let (aw, ah) = match &s.kind {
                             SourceKind::Display { w, h, .. } => (*w, *h),
+                            SourceKind::Window { target, .. } => {
+                                window_native_size(target).unwrap_or((s.w, s.h))
+                            }
                             _ => (s.w, s.h),
                         };
                         let (x, y, w, h) = fit_rect(aw, ah, cw as i32, ch as i32);
@@ -7111,6 +8577,10 @@ impl AppState {
                     _ => {
                         if let SourceKind::Display { w, h, .. } = &s.kind {
                             (s.w, s.h) = ((*w).clamp(MIN_DIM, MAX_W), (*h).clamp(MIN_DIM, MAX_H));
+                        } else if let SourceKind::Window { target, .. } = &s.kind {
+                            if let Some((w, h)) = window_native_size(target) {
+                                (s.w, s.h) = (w.clamp(MIN_DIM, MAX_W), h.clamp(MIN_DIM, MAX_H));
+                            }
                         } else if let SourceKind::Webcam { size, .. } = &s.kind
                             && let Some((w, h)) = parse_size(size)
                         {
@@ -7315,6 +8785,61 @@ impl AppState {
                     Err(e) => dialog::alert_default(&format!("Load failed: {e}")),
                 }
             }
+            Msg::Health => {
+                self.show_health();
+            }
+            Msg::Wizard => {
+                let Some(c) = wizard_dialog(&self.prof.settings, &self.ff) else {
+                    return;
+                };
+                if self.outputs_active() {
+                    dialog::alert_default(
+                        "Stop recording/streaming before running the setup wizard.",
+                    );
+                    return;
+                }
+                let mut np = self.prof.clone();
+                if let Err(e) = wizard_apply(&mut np, &c) {
+                    dialog::alert_default(&e);
+                    return;
+                }
+                self.prof = np;
+                self.log.set_secrets(secrets_of(&self.prof.settings));
+                self.sel = None;
+                self.apply_scene();
+                self.ensure_audio();
+                self.refresh_scenes();
+                self.refresh_sources();
+                self.save();
+                self.show_stream_warnings();
+            }
+            Msg::Hotkeys => {
+                let cur = self.prof.settings.clone();
+                if let Some((on, keys)) = hotkeys_dialog(&cur) {
+                    self.prof.settings.hotkeys_on = on;
+                    self.prof.settings.hotkeys = keys;
+                    self.apply_hotkeys(true);
+                    self.save();
+                }
+            }
+            Msg::Hot(a) => match a {
+                HotAction::ToggleRecord => self.handle(Msg::ToggleRecord),
+                HotAction::ToggleStream => self.handle(Msg::ToggleStream),
+                HotAction::Screenshot => self.handle(Msg::Screenshot),
+                HotAction::Scene(n) => self.handle(Msg::SceneGoto(n)),
+                HotAction::NextScene | HotAction::PrevScene => {
+                    let n = self.prof.scenes.len();
+                    if n > 1 {
+                        let c = self.prof.current;
+                        let t = if a == HotAction::NextScene {
+                            (c + 1) % n
+                        } else {
+                            (c + n - 1) % n
+                        };
+                        self.handle(Msg::SceneGoto(t + 1));
+                    }
+                }
+            },
             Msg::About => dialog::message_default(&format!(
                 "{APP_NAME} v{APP_VERSION}\nLightweight OBS-style recorder & streamer\nRust + FLTK, encoding via ffmpeg.\n\n{}\nProfile: {}",
                 if self.ff.ok {
@@ -7515,6 +9040,7 @@ fn main() {
     let mut profile_path = config_dir().join("profile.json");
     let mut auto_rec: Option<Duration> = None;
     let mut auto_stream: Option<Duration> = None;
+    let mut explicit_profile = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -7527,7 +9053,10 @@ fn main() {
                 return;
             }
             "--profile" => match args.next() {
-                Some(p) => profile_path = PathBuf::from(p),
+                Some(p) => {
+                    profile_path = PathBuf::from(p);
+                    explicit_profile = true;
+                }
                 None => {
                     eprint!("--profile needs a path\n\n{}", usage());
                     std::process::exit(2);
@@ -7569,6 +9098,7 @@ fn main() {
         }));
     }
 
+    let first_run = !profile_path.exists();
     let prof = if profile_path.exists() {
         match load_profile(&profile_path) {
             Ok(p) => p,
@@ -7645,6 +9175,7 @@ fn main() {
         dsp: Arc::new(Mutex::new(AudioDsp::default())),
         meters: meters.clone(),
         rec_path: None,
+        health_win: None,
     };
     st.log_ff();
     if !st.ff.ok {
@@ -7682,7 +9213,24 @@ fn main() {
         });
     }
 
+    st.apply_hotkeys(false);
+    if first_run && !explicit_profile && auto_rec.is_none() && auto_stream.is_none() {
+        q.send(Msg::Wizard);
+    }
     while fl.wait() {
+        // v1.5.0: global-hotkey events from the Windows hotkey thread.
+        loop {
+            let a = lock(&HOT_Q).pop_front();
+            match a {
+                Some(a) => q.send(Msg::Hot(a)),
+                None => break,
+            }
+        }
+        for name in std::mem::take(&mut *lock(&HOT_ERR)) {
+            st.log.log(format!(
+                "[hotkeys] could not register {name} — already used by another program?"
+            ));
+        }
         while let Some(m) = q.pop() {
             st.handle(m);
         }
@@ -7926,7 +9474,7 @@ mod tests {
         assert!(j.contains("-f tee -use_fifo 1") && j.contains("+global_header"));
         assert_eq!(
             a.last().unwrap(),
-            "[f=flv:flvflags=no_duration_filesize:onfail=ignore]rtmps://k/app/key1|[f=mpegts:onfail=ignore]srt://h:1?streamid=x"
+            "[f=flv:flvflags=no_duration_filesize:onfail=ignore]rtmps://k/app/key1|[f=mpegts:onfail=ignore]srt://h:1?streamid=x|[f=mpegts:onfail=ignore]pipe:1"
         );
     }
 
@@ -8006,6 +9554,327 @@ mod tests {
             r.q.iter().copied().collect::<Vec<_>>(),
             [0.0, 0.0, -4.0, 0.25]
         );
+    }
+
+    #[test]
+    fn v150_health() {
+        let mut st = StreamStats::default();
+        assert!(parse_progress_line("bitrate=N/A", &mut st));
+        assert!(parse_progress_line("fps=29.97", &mut st));
+        assert!(parse_progress_line("speed=0.98x", &mut st));
+        assert!(parse_progress_line("drop_frames=12", &mut st));
+        assert!(parse_progress_line("dup_frames=3", &mut st));
+        assert!(parse_progress_line("total_size=0", &mut st));
+        assert!(parse_progress_line("progress=continue", &mut st));
+        assert_eq!((st.fps, st.speed), (29.97, 0.98));
+        assert_eq!((st.drop_frames, st.dup_frames), (12, 3));
+        assert_eq!((st.kbps, st.total_bytes), (0.0, 0)); // owned by the meter
+        assert!(st.updated.is_some());
+        // Garbage keeps the previous value; real errors are not consumed.
+        assert!(parse_progress_line("speed=-5x", &mut st));
+        assert_eq!(st.speed, 0.98);
+        // The meter's rate helper: 1 MiB in 2 s = 4194 kbps; degenerate input is 0.
+        assert_eq!(rate_kbps(1_048_576, Duration::from_secs(2)).round(), 4194.0);
+        assert_eq!(rate_kbps(100, Duration::ZERO), 0.0);
+        assert!(!parse_progress_line(
+            "[flv @ 0x5] Connection reset by peer",
+            &mut st
+        ));
+        assert!(!parse_progress_line("no equals sign here", &mut st));
+        // Verdicts, worst first.
+        let ok = StreamStats {
+            speed: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(health_verdict(&ok, false, 0, 2, 0).1, 0);
+        assert_eq!(health_verdict(&ok, true, 0, 2, 0).1, 1);
+        assert_eq!(health_verdict(&ok, false, 1, 2, 0).1, 1);
+        assert_eq!(health_verdict(&ok, false, 2, 2, 0).1, 2);
+        let slow = StreamStats {
+            speed: 0.7,
+            ..Default::default()
+        };
+        assert_eq!(health_verdict(&slow, false, 0, 1, 0).1, 1);
+        assert_eq!(health_verdict(&ok, false, 0, 1, 5).1, 1);
+        // -progress is requested for streams only.
+        let ff = FfInfo::default();
+        let s = Settings {
+            audio_api: "none".into(),
+            ..Settings::default()
+        };
+        let a = encoder_args(&s, &ff, OutKind::Stream, &["rtmp://x/y".into()], None);
+        assert!(a.windows(2).any(|w| w == ["-progress", "pipe:2"]));
+        let a = encoder_args(&s, &ff, OutKind::Record, &["/tmp/x.mkv".into()], None);
+        assert!(!a.iter().any(|x| x == "-progress"));
+    }
+
+    #[test]
+    fn v150_hotkeys() {
+        assert_eq!(parse_hotkey("Ctrl+Alt+R"), Ok((HK_CTRL | HK_ALT, 0x52)));
+        assert_eq!(parse_hotkey(" shift + f5 "), Ok((HK_SHIFT, 0x74)));
+        assert_eq!(parse_hotkey("Alt+Right"), Ok((HK_ALT, 0x27)));
+        assert_eq!(parse_hotkey("Win+Ctrl+9"), Ok((HK_WIN | HK_CTRL, 0x39)));
+        assert_eq!(parse_hotkey("Ctrl+F24"), Ok((HK_CTRL, 0x87)));
+        for bad in [
+            "",
+            "R",
+            "F5",
+            "Ctrl",
+            "Ctrl+",
+            "+R",
+            "Ctrl+Alt",
+            "Ctrl+A+B",
+            "Ctrl+F25",
+            "Ctrl+F0",
+            "Ctrl+Banana",
+            "Ctrl++R",
+        ] {
+            assert!(parse_hotkey(bad).is_err(), "{bad:?} should be rejected");
+        }
+        // Every default binding parses, every action id is known, no collisions.
+        let d = default_hotkeys();
+        assert_eq!(d.len(), HOT_IDS.len());
+        for h in &d {
+            assert!(parse_hotkey(&h.keys).is_ok(), "{}", h.action);
+            assert!(hot_action(&h.action).is_some(), "{}", h.action);
+        }
+        assert!(hotkey_conflicts(&d).is_empty());
+        assert_eq!(hot_action("scene7"), Some(HotAction::Scene(7)));
+        assert_eq!(hot_action("scene0"), None);
+        assert_eq!(hot_action("scene10"), None);
+        assert_eq!(hot_action("rm -rf"), None);
+        // Collisions are found regardless of case/order.
+        let mut c = d.clone();
+        c[1].keys = "alt+ctrl+r".into();
+        assert_eq!(
+            hotkey_conflicts(&c),
+            vec![("record".into(), "stream".into())]
+        );
+        // Sanitiser: unknown dropped, missing refilled, junk cleared, long input capped.
+        let mut v = vec![
+            Hotkey {
+                action: "record".into(),
+                keys: "nonsense".into(),
+            },
+            Hotkey {
+                action: "evil".into(),
+                keys: "Ctrl+Alt+X".into(),
+            },
+            Hotkey {
+                action: "stream".into(),
+                keys: "x".repeat(10_000),
+            },
+            Hotkey {
+                action: "scene1".into(),
+                keys: "".into(),
+            },
+        ];
+        sanitize_hotkeys(&mut v);
+        assert_eq!(v.len(), HOT_IDS.len());
+        assert_eq!(v[0].keys, ""); // junk cleared
+        assert_eq!(v[1].keys, ""); // over-long junk cleared
+        assert_eq!(v[5].keys, ""); // user-unbound stays unbound
+        assert_eq!(v[6].keys, "Ctrl+Alt+2"); // missing -> default
+        // Old profiles (no hotkey fields) get the defaults.
+        let mut j = serde_json::to_value(Settings::default()).unwrap();
+        j.as_object_mut().unwrap().remove("hotkeys");
+        j.as_object_mut().unwrap().remove("hotkeys_on");
+        let old: Settings = serde_json::from_value(j).unwrap();
+        assert!(old.hotkeys_on);
+        assert_eq!(old.hotkeys, default_hotkeys());
+        // The event queue is bounded plain data (no FLTK needed).
+        lock(&HOT_Q).push_back(HotAction::NextScene);
+        assert_eq!(lock(&HOT_Q).pop_front(), Some(HotAction::NextScene));
+    }
+
+    #[test]
+    fn v150_window_capture() {
+        assert!(valid_x11_window_id("0x1c00007"));
+        assert!(valid_x11_window_id(" 0xABCdef "));
+        for bad in [
+            "",
+            "0x",
+            "1c00007",
+            "0xzz",
+            "0x1;rm",
+            "0x12345678901234567",
+            "-i x",
+        ] {
+            assert!(!valid_x11_window_id(bad), "{bad:?}");
+        }
+        let sample = r#"
+xwininfo: Window id: 0x3a1 (the root window) (has no name)
+
+  Root window id: 0x3a1 (the root window) (has no name)
+  Parent window id: 0x0 (none)
+     3 children:
+     0x1c00007 "Terminal – bash": ("xterm" "XTerm")  800x600+10+20  +10+20
+        1 child:
+        0x1c00008 (has no name): ()  1x1+-1+-1  +11+21
+     0x1e00003 "Docs | Editor": ("a" "A")  1280x720+0+0  +0+0
+     0x1e00009 "Tiny": ("t" "T")  20x20+0+0  +0+0
+     0x1e0000a "": ("t" "T")  900x900+0+0  +0+0
+     0x1c00007 "Terminal dup": ("xterm" "XTerm")  800x600+10+20  +10+20
+"#;
+        let l = parse_xwininfo_tree(sample);
+        assert_eq!(l.len(), 2, "{l:?}");
+        assert_eq!(l[0].0, "0x1c00007");
+        assert!(l[0].1.contains("Terminal") && l[0].1.contains("800x600"));
+        assert_eq!(l[1].0, "0x1e00003");
+        assert!(parse_xwininfo_tree("garbage\n\n0x1 \"x\"").is_empty());
+        // Signature changes when the window changes -> runtime restarts.
+        let mk = |t: &str| Source {
+            id: 1,
+            name: "w".into(),
+            kind: SourceKind::Window {
+                target: t.into(),
+                cursor: true,
+            },
+            visible: true,
+            x: 0,
+            y: 0,
+            w: 640,
+            h: 360,
+            opacity: 100,
+        };
+        assert_ne!(
+            source_sig(&mk("0x1"), 30, "ffmpeg"),
+            source_sig(&mk("0x2"), 30, "ffmpeg")
+        );
+        assert_eq!(
+            SourceKind::Window {
+                target: "x".into(),
+                cursor: true
+            }
+            .index(),
+            5
+        );
+        // JSON round trip.
+        let k = mk("0x1c00007").kind;
+        let j = serde_json::to_string(&k).unwrap();
+        assert!(j.contains("\"type\":\"window\""));
+        assert_eq!(serde_json::from_str::<SourceKind>(&j).unwrap(), k);
+        if cfg!(all(unix, not(target_os = "macos"))) {
+            let a = capture_args(&mk("0x1c00007").kind, 640, 360, 30).unwrap();
+            assert!(a.windows(2).any(|w| w == ["-window_id", "0x1c00007"]));
+            assert!(capture_args(&mk("0x1;evil").kind, 640, 360, 30).is_err());
+        }
+        assert!(capture_args(&mk("  ").kind, 640, 360, 30).is_err());
+        assert_eq!(
+            parse_xwininfo_size("  Width: 844\n  Height: 484\n  Depth: 24"),
+            Some((844, 484))
+        );
+        assert_eq!(parse_xwininfo_size("Width: 0\nHeight: 5"), None);
+        assert_eq!(parse_xwininfo_size("junk"), None);
+        assert_eq!(window_native_size("0x1;evil"), None); // never reaches a process
+        // Region picker geometry works in any drag direction.
+        assert_eq!(drag_rect((10, 20), (110, 70)), (10, 20, 100, 50));
+        assert_eq!(drag_rect((110, 70), (10, 20)), (10, 20, 100, 50));
+        assert_eq!(drag_rect((5, 5), (5, 5)), (5, 5, 0, 0));
+    }
+
+    #[test]
+    fn v150_wizard() {
+        let mut prof = Profile {
+            format: 1,
+            settings: Settings::default(),
+            scenes: vec![Scene {
+                name: "Scene 1".into(),
+                sources: vec![Source {
+                    id: 7,
+                    name: "Colour".into(),
+                    kind: SourceKind::Color { r: 1, g: 2, b: 3 },
+                    visible: true,
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1080,
+                    opacity: 100,
+                }],
+            }],
+            current: 0,
+        };
+        let c = WizardChoices {
+            rect: (0, 0, 2560, 1440),
+            mic: "usb-mic".into(),
+            desktop: "@DEFAULT_MONITOR@".into(),
+            service: "kick".into(),
+            url: "".into(),
+            key: "sk_abc123".into(),
+        };
+        wizard_apply(&mut prof, &c).unwrap();
+        let sc = &prof.scenes[0];
+        assert_eq!(sc.sources.len(), 2);
+        assert_eq!(sc.sources[1].id, 8); // fresh id, existing source untouched
+        assert!(matches!(
+            sc.sources[1].kind,
+            SourceKind::Display {
+                w: 2560,
+                h: 1440,
+                ..
+            }
+        ));
+        assert_eq!((sc.sources[1].w, sc.sources[1].h), (1920, 1080)); // letterboxed 16:9
+        assert_eq!(prof.settings.mic_device, "usb-mic");
+        assert_eq!(prof.settings.destinations.len(), 1);
+        assert_eq!(prof.settings.destinations[0].service, "kick");
+        assert!(prof.settings.destinations[0].url.starts_with("rtmps://"));
+        // Running it again replaces rather than duplicates.
+        let c2 = WizardChoices {
+            rect: (0, 0, 1280, 720),
+            key: "sk_new".into(),
+            ..c.clone()
+        };
+        wizard_apply(&mut prof, &c2).unwrap();
+        assert_eq!(prof.scenes[0].sources.len(), 2);
+        assert_eq!(prof.settings.destinations.len(), 1);
+        assert_eq!(prof.settings.destinations[0].key, "sk_new");
+        // A second service is added next to the first.
+        let c3 = WizardChoices {
+            service: "rumble".into(),
+            key: "rk".into(),
+            ..c.clone()
+        };
+        wizard_apply(&mut prof, &c3).unwrap();
+        assert_eq!(prof.settings.destinations.len(), 2);
+        // "Skip streaming" leaves destinations alone; bad input leaves the profile untouched.
+        let n = prof.settings.destinations.len();
+        wizard_apply(
+            &mut prof,
+            &WizardChoices {
+                service: "".into(),
+                ..c.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(prof.settings.destinations.len(), n);
+        let before = prof.clone().scenes[0].sources.len();
+        assert!(
+            wizard_apply(
+                &mut prof,
+                &WizardChoices {
+                    key: "".into(),
+                    ..c.clone()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            wizard_apply(
+                &mut prof,
+                &WizardChoices {
+                    rect: (0, 0, 0, 10),
+                    ..c.clone()
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(prof.scenes[0].sources.len(), before);
+        let mut empty = Profile {
+            scenes: vec![],
+            ..prof.clone()
+        };
+        assert!(wizard_apply(&mut empty, &c).is_err());
     }
 
     #[test]

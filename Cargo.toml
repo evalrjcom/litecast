@@ -1,6 +1,6 @@
 [package]
 name = "litecast"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 rust-version = "1.88"
 description = "LiteCast Studio — lightweight OBS-style recorder / streamer (Rust + FLTK + ffmpeg)"
@@ -26,6 +26,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_IO",
     "Win32_System_SystemInformation", # v1.3.2: GetLocalTime for log stamps
     "Win32_System_Registry",          # v1.3.3: Windows light/dark preference
+    "Win32_UI_Input_KeyboardAndMouse", # v1.5.0: RegisterHotKey
+    "Win32_UI_WindowsAndMessaging",    # v1.5.0: hotkey message pump, EnumWindows
 ] }
 
 [profile.release]
