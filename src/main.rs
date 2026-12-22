@@ -1,5 +1,5 @@
 // =============================================================================
-//  litecast_v1.5.1 — LiteCast Studio
+//  litecast_v1.6.0 — LiteCast Studio
 //  A lightweight OBS-style recorder / live streamer in Rust + FLTK.
 //
 //  Architecture (one process, ffmpeg used as an external worker binary):
@@ -25,6 +25,10 @@
 //  Runtime: ffmpeg >= 4.4 on PATH (or set in Settings).
 //
 //  Changelog
+//   1.6.0  One relay process per destination with its own kbps, sent MB and
+//          reconnects (replaces the tee muxer); hotkeys are captured by
+//          pressing them; recordings can split by time or size without gaps;
+//          Text / Clock overlay source with lower-third and BRB presets.
 //   1.5.1  Audit release. Stalled streams no longer show their last healthy
 //          bitrate; default scene hotkeys no longer collide with Intel's
 //          Ctrl+Alt+Arrow screen rotation (1.5.0 defaults migrate); hotkey
@@ -97,7 +101,7 @@
 //          are detected as newest.
 //   1.1.0  Kick + Rumble (+ Twitch/YouTube/custom) stream destinations with
 //          presets; multistream to all enabled destinations from ONE encode
-//          (tee + fifo) with per-destination auto-reconnect; silent audio
+//          (one relay process each) with per-destination auto-reconnect; silent audio
 //          track when no audio device is set; x264 CBR (nal-hrd) for live;
 //          RTMPS capability check; pre-flight bitrate/keyframe warnings;
 //          v1.0 single URL/key profiles migrate automatically.
@@ -136,7 +140,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -334,6 +338,10 @@ struct Settings {
     keyint_sec: u32,
     rec_dir: String,
     rec_format: String,
+    /// v1.6.0: start a new recording file after this many minutes (0 = off).
+    rec_split_min: u32,
+    /// v1.6.0: ...or after this many MB (0 = off).
+    rec_split_mb: u32,
     /// v1.1: multistream destinations (Kick, Rumble, Twitch, YouTube, custom).
     destinations: Vec<Destination>,
     /// v1.0 single-destination fields: read for migration, never written back.
@@ -554,6 +562,90 @@ fn parse_hotkey(s: &str) -> Result<(u32, u32), String> {
     Ok((mods, vk))
 }
 
+/// v1.6.0: binding text for a key press (FLTK keysym), or None when the key
+/// cannot be bound or no modifier is held. Pure.
+fn hotkey_name(mods: u32, key: i32) -> Option<String> {
+    let base = match key {
+        k @ 0x61..=0x7a => ((k as u8) - b'a' + b'A') as char,
+        k @ 0x30..=0x39 => k as u8 as char,
+        _ => '\0',
+    };
+    let name = if base != '\0' {
+        base.to_string()
+    } else {
+        match key {
+            k @ 0xffbe..=0xffd5 => format!("F{}", k - 0xffbd),
+            0xff51 => "Left".into(),
+            0xff52 => "Up".into(),
+            0xff53 => "Right".into(),
+            0xff54 => "Down".into(),
+            0x20 => "Space".into(),
+            0xff0d => "Enter".into(),
+            0xff09 => "Tab".into(),
+            0xff50 => "Home".into(),
+            0xff57 => "End".into(),
+            0xff55 => "PageUp".into(),
+            0xff56 => "PageDown".into(),
+            0xff63 => "Insert".into(),
+            0xffff => "Delete".into(),
+            0xff13 => "Pause".into(),
+            _ => return None,
+        }
+    };
+    if mods == 0 {
+        return None;
+    }
+    let mut out = String::new();
+    for (bit, label) in [
+        (HK_CTRL, "Ctrl+"),
+        (HK_ALT, "Alt+"),
+        (HK_SHIFT, "Shift+"),
+        (HK_WIN, "Win+"),
+    ] {
+        if mods & bit != 0 {
+            out += label;
+        }
+    }
+    Some(out + &name)
+}
+
+/// Make a binding field record the keys pressed instead of typed text.
+fn capture_keys(inp: &mut Input) {
+    inp.set_tooltip("Click, then press the combination. Backspace clears.");
+    // FLTK inserts typed characters before our handler runs, so block editing.
+    inp.set_readonly(true);
+    inp.handle(|w, ev| {
+        if ev != Event::KeyDown {
+            return ev == Event::Paste;
+        }
+        let mut mods = 0;
+        for (on, bit) in [
+            (app::is_event_ctrl(), HK_CTRL),
+            (app::is_event_alt(), HK_ALT),
+            (app::is_event_shift(), HK_SHIFT),
+            (app::is_event_command() && cfg!(target_os = "macos"), HK_WIN),
+            (
+                app::event_state().contains(fltk::enums::EventState::Meta),
+                HK_WIN,
+            ),
+        ] {
+            if on {
+                mods |= bit;
+            }
+        }
+        let key = app::event_key().bits();
+        if mods & !HK_SHIFT == 0 && matches!(key, 0xff09 | 0xff0d | 0xff1b) {
+            return false; // Tab / Enter / Esc keep their dialog meaning
+        }
+        if mods == 0 && matches!(key, 0xff08 | 0xffff) {
+            w.set_value("");
+        } else if let Some(n) = hotkey_name(mods, key) {
+            w.set_value(&n);
+        }
+        true
+    });
+}
+
 /// Pairs of actions whose bindings collide (case/order-insensitive). Pure.
 fn hotkey_conflicts(v: &[Hotkey]) -> Vec<(String, String)> {
     let mut out = vec![];
@@ -697,6 +789,8 @@ impl Default for Settings {
             keyint_sec: 2,
             rec_dir: rec_dir.to_string_lossy().into_owned(),
             rec_format: "mkv".into(),
+            rec_split_min: 0,
+            rec_split_mb: 0,
             destinations: vec![],
             stream_url: String::new(),
             stream_key: String::new(),
@@ -749,6 +843,19 @@ enum SourceKind {
         target: String,
         cursor: bool,
     },
+    /// v1.6.0: text overlay drawn by ffmpeg drawtext. `|` breaks lines;
+    /// `backdrop` is the alpha of a black box behind the text (0 = none);
+    /// `clock` shows the local time instead of `text`.
+    Text {
+        text: String,
+        r: u8,
+        g: u8,
+        b: u8,
+        backdrop: u8,
+        clock: bool,
+        #[serde(default)]
+        layout: String,
+    },
 }
 impl SourceKind {
     fn label(&self) -> &'static str {
@@ -759,6 +866,7 @@ impl SourceKind {
             SourceKind::Image { .. } => "Image",
             SourceKind::Color { .. } => "Color",
             SourceKind::Window { .. } => "Window",
+            SourceKind::Text { .. } => "Text",
         }
     }
     fn index(&self) -> i32 {
@@ -769,6 +877,7 @@ impl SourceKind {
             SourceKind::Image { .. } => 3,
             SourceKind::Color { .. } => 4,
             SourceKind::Window { .. } => 5,
+            SourceKind::Text { .. } => 6,
         }
     }
 }
@@ -903,6 +1012,10 @@ fn sanitize(p: &mut Profile) {
     if !THEMES.contains(&s.theme.as_str()) {
         s.theme = d.theme.clone(); // v1.3.3: whitelist
     }
+    s.rec_split_min = s.rec_split_min.min(1440);
+    if s.rec_split_mb != 0 {
+        s.rec_split_mb = s.rec_split_mb.clamp(100, 1_000_000);
+    }
     migrate_audio(s, cfg!(windows), &d);
     s.audio_dsp.sanitize();
     if s.ffmpeg_path.trim().is_empty() {
@@ -1003,6 +1116,12 @@ fn sanitize(p: &mut Profile) {
                     *path = truncate_chars(&path.replace('\0', ""), 4096);
                 }
                 SourceKind::Color { .. } => {}
+                SourceKind::Text { text, layout, .. } => {
+                    *text = truncate_chars(&text.replace('\0', ""), 200);
+                    if !TEXT_LAYOUTS.contains(&layout.as_str()) {
+                        layout.clear();
+                    }
+                }
                 SourceKind::Window { target, .. } => {
                     *target = truncate_chars(&target.replace('\0', ""), 512);
                 }
@@ -1667,30 +1786,6 @@ fn rate_kbps(bytes: u64, dt: Duration) -> f64 {
     }
 }
 
-/// Count the bytes ffmpeg writes to stdout (the meter slave) and publish a
-/// ~1 s bitrate into `stats`. Always drains, so ffmpeg can never block on it.
-fn spawn_meter(mut out: std::process::ChildStdout, stats: Arc<Mutex<StreamStats>>) {
-    let _ = thread::Builder::new().name("meter".into()).spawn(move || {
-        let mut buf = vec![0u8; 64 * 1024];
-        let (mut win_bytes, mut t0) = (0u64, Instant::now());
-        loop {
-            match out.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    win_bytes += n as u64;
-                    let mut st = lock(&stats);
-                    st.total_bytes = st.total_bytes.saturating_add(n as u64);
-                    st.meter_at = Some(Instant::now());
-                    if t0.elapsed() >= Duration::from_secs(1) {
-                        st.kbps = rate_kbps(win_bytes, t0.elapsed());
-                        (win_bytes, t0) = (0, Instant::now());
-                    }
-                }
-            }
-        }
-    });
-}
-
 /// Overall verdict for the health window: (text, level 0 ok / 1 warn / 2 bad).
 fn health_verdict(
     st: &StreamStats,
@@ -1720,12 +1815,302 @@ fn health_verdict(
 /// Bounded line reader for child stderr. Drains continuously so a chatty
 /// ffmpeg can never fill the pipe and deadlock.
 type LineHook = Box<dyn Fn(&str) -> bool + Send>;
-/// (name, ingest URL, last error time) per stream destination.
-/// (name, ingest URL, last error time, error bursts seen = reconnects).
-type DestHealth = Arc<Mutex<Vec<(String, String, Option<Instant>, u32)>>>;
+/// v1.6.0: live state of one stream destination (one relay process each).
+#[derive(Clone, Default)]
+struct Link {
+    name: String,
+    kbps: f64,
+    bytes: u64,
+    meter_at: Option<Instant>,
+    /// Rate window: (start, bytes since start).
+    window: Option<(Instant, u64)>,
+    last_err: Option<Instant>,
+    reconnects: u32,
+}
+type DestHealth = Arc<Mutex<Vec<Link>>>;
 
-/// v1.5.0: encoder-wide stats parsed from `ffmpeg -progress` (the tee muxer
-/// only reports totals, so per-destination data is limited to link state).
+impl Link {
+    fn live_kbps(&self) -> f64 {
+        match self.meter_at {
+            Some(t) if t.elapsed() < Duration::from_secs(3) => self.kbps,
+            _ => 0.0,
+        }
+    }
+    /// Bytes ffmpeg reports as written to this destination (`total_size`,
+    /// which stays absent until the connection is actually open).
+    fn sent(&mut self, n: u64) {
+        if n == 0 {
+            return;
+        }
+        let now = Instant::now();
+        self.bytes = self.bytes.saturating_add(n);
+        self.meter_at = Some(now);
+        let Some((t0, win)) = self.window.as_mut() else {
+            self.window = Some((now, 0));
+            return;
+        };
+        *win = win.saturating_add(n);
+        let dt = t0.elapsed();
+        if dt >= Duration::from_secs(2) {
+            self.kbps = rate_kbps(*win, dt);
+            self.window = Some((now, 0));
+        }
+    }
+    fn state(&self) -> &'static str {
+        if self
+            .meter_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+        {
+            "✓ connected"
+        } else if self.last_err.is_some() {
+            "⟳ reconnecting"
+        } else {
+            "… connecting"
+        }
+    }
+    fn failing(&self) -> bool {
+        self.state().starts_with('⟳')
+    }
+    fn fail(&mut self) {
+        self.last_err = Some(Instant::now());
+        self.reconnects = self.reconnects.saturating_add(1);
+        self.meter_at = None;
+        self.window = None;
+        self.kbps = 0.0;
+    }
+}
+
+/// Argv of one destination relay: remux (no re-encode) the encoder's MPEG-TS.
+fn relay_args(url: &str) -> Vec<String> {
+    let mut a: Vec<&str> = vec![
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostats",
+        "-progress",
+        "pipe:2",
+        "-fflags",
+        "+discardcorrupt",
+        "-f",
+        "mpegts",
+        "-i",
+        "pipe:0",
+        "-map",
+        "0",
+        "-c",
+        "copy",
+    ];
+    if url.to_ascii_lowercase().starts_with("srt://") {
+        a.extend(["-f", "mpegts"]);
+    } else {
+        a.extend(["-f", "flv", "-flvflags", "no_duration_filesize"]);
+    }
+    a.push(url);
+    a.into_iter().map(str::to_string).collect()
+}
+
+/// Encoder output waiting for one destination.
+struct Feed {
+    tx: std::sync::mpsc::Sender<Arc<Vec<u8>>>,
+    backlog: Arc<AtomicUsize>,
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+struct Relay {
+    child: Arc<Mutex<Option<Child>>>,
+    thread: JoinHandle<()>,
+}
+
+struct RelayCfg {
+    idx: usize,
+    name: String,
+    ffmpeg: String,
+    args: Vec<String>,
+    log: Logger,
+    links: DestHealth,
+    stop: Arc<AtomicBool>,
+    last_err: Arc<Mutex<String>>,
+}
+
+/// Keep one destination connected: its failures and stalls never reach the
+/// encoder or the other destinations.
+fn relay_loop(
+    c: RelayCfg,
+    rx: std::sync::mpsc::Receiver<Arc<Vec<u8>>>,
+    backlog: Arc<AtomicUsize>,
+    slot: Arc<Mutex<Option<Child>>>,
+) {
+    use std::sync::mpsc::RecvTimeoutError as E;
+    let mut backoff = Duration::from_secs(2);
+    let discard = |d: Arc<Vec<u8>>| {
+        backlog.fetch_sub(d.len(), Relaxed);
+    };
+    loop {
+        let started = Instant::now();
+        let mut finished = false;
+        let mut cmd = ffmpeg_cmd(&c.ffmpeg);
+        cmd.args(&c.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        match cmd.spawn() {
+            Err(e) => c
+                .log
+                .log(format!("[stream:{}] cannot start relay: {e}", c.name)),
+            Ok(mut child) => {
+                let stdin = child.stdin.take();
+                let drain = child.stderr.take().and_then(|e| {
+                    let tag = format!("stream:{}", c.name);
+                    let (links, idx) = (c.links.clone(), c.idx);
+                    let total = AtomicU64::new(0);
+                    let hook: LineHook = Box::new(move |line: &str| {
+                        if let Some(v) = line.strip_prefix("total_size=") {
+                            if let Ok(t) = v.trim().parse::<u64>() {
+                                let new = t.saturating_sub(total.swap(t, Relaxed));
+                                if let Some(l) = lock(&links).get_mut(idx) {
+                                    l.sent(new);
+                                }
+                            }
+                            return true;
+                        }
+                        // A relay that (re)joins mid-GOP complains until the
+                        // next keyframe: expected, not worth reporting.
+                        parse_progress_line(line, &mut StreamStats::default())
+                            || [
+                                "non-existing PPS",
+                                "decode_slice_header",
+                                "no frame!",
+                                "Last message repeated",
+                            ]
+                            .iter()
+                            .any(|n| line.contains(n))
+                    });
+                    spawn_stderr_drain_hook(e, tag, c.log.clone(), c.last_err.clone(), Some(hook))
+                });
+                *lock(&slot) = Some(child);
+                if let Some(mut stdin) = stdin {
+                    loop {
+                        match rx.recv_timeout(Duration::from_millis(200)) {
+                            Ok(d) => {
+                                backlog.fetch_sub(d.len(), Relaxed);
+                                if stdin.write_all(&d).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(E::Timeout) => {
+                                let exited = lock(&slot)
+                                    .as_mut()
+                                    .is_none_or(|ch| !matches!(ch.try_wait(), Ok(None)));
+                                if exited {
+                                    break;
+                                }
+                            }
+                            Err(E::Disconnected) => {
+                                finished = true;
+                                break;
+                            }
+                        }
+                    }
+                } // stdin dropped here: EOF lets ffmpeg close the stream cleanly
+                let t = Instant::now();
+                loop {
+                    let mut g = lock(&slot);
+                    let Some(ch) = g.as_mut() else { break };
+                    if !matches!(ch.try_wait(), Ok(None)) || t.elapsed() > Duration::from_secs(5) {
+                        let _ = ch.kill();
+                        let _ = ch.wait();
+                        *g = None;
+                        break;
+                    }
+                    drop(g);
+                    thread::sleep(Duration::from_millis(30));
+                }
+                if let Some(d) = drain {
+                    let _ = d.join();
+                }
+            }
+        }
+        if finished || c.stop.load(Relaxed) {
+            break;
+        }
+        if started.elapsed() > Duration::from_secs(30) {
+            backoff = Duration::from_secs(2);
+        }
+        if let Some(l) = lock(&c.links).get_mut(c.idx) {
+            l.fail();
+        }
+        c.log.log(format!(
+            "[stream:{}] link lost; reconnecting in {}s",
+            c.name,
+            backoff.as_secs()
+        ));
+        let until = Instant::now() + backoff;
+        while Instant::now() < until {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(d) => discard(d),
+                Err(E::Timeout) => {}
+                Err(E::Disconnected) => return,
+            }
+        }
+        while let Ok(d) = rx.try_recv() {
+            discard(d); // never replay stale video after a reconnect
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(10));
+    }
+}
+
+/// Read the encoder's TS output and hand each chunk to every destination.
+/// Never blocks: a destination that falls `limit` bytes behind is restarted.
+fn spawn_fanout(
+    mut out: std::process::ChildStdout,
+    stats: Arc<Mutex<StreamStats>>,
+    links: DestHealth,
+    feeds: Vec<Feed>,
+    limit: usize,
+) {
+    let _ = thread::Builder::new().name("fanout".into()).spawn(move || {
+        let mut buf = vec![0u8; 64 * 1024];
+        let (mut win, mut t0) = (0u64, Instant::now());
+        loop {
+            let n = match out.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            win += n as u64;
+            {
+                let mut st = lock(&stats);
+                st.total_bytes = st.total_bytes.saturating_add(n as u64);
+                st.meter_at = Some(Instant::now());
+                if t0.elapsed() >= Duration::from_secs(1) {
+                    st.kbps = rate_kbps(win, t0.elapsed());
+                    (win, t0) = (0, Instant::now());
+                }
+            }
+            let chunk = Arc::new(buf[..n].to_vec());
+            for (i, f) in feeds.iter().enumerate() {
+                if f.backlog.load(Relaxed).saturating_add(n) > limit {
+                    // Stalled link: killing the relay unblocks its writer.
+                    if let Some(ch) = lock(&f.child).as_mut()
+                        && matches!(ch.try_wait(), Ok(None))
+                    {
+                        let _ = ch.kill();
+                        if let Some(l) = lock(&links).get_mut(i) {
+                            l.last_err = Some(Instant::now());
+                        }
+                    }
+                    continue;
+                }
+                f.backlog.fetch_add(n, Relaxed);
+                if f.tx.send(chunk.clone()).is_err() {
+                    f.backlog.fetch_sub(n, Relaxed);
+                }
+            }
+        } // dropping `feeds` tells every relay to finish
+    });
+}
+
+/// v1.5.0: encoder-wide stats parsed from `ffmpeg -progress`
+/// (per-destination figures live in `Link`).
 #[derive(Default, Clone, Debug, PartialEq)]
 struct StreamStats {
     kbps: f64,
@@ -1766,8 +2151,8 @@ fn parse_progress_line(line: &str, st: &mut StreamStats) -> bool {
             .filter(|f| f.is_finite() && *f >= 0.0)
     };
     match k.trim() {
-        // Consumed but ignored: with tee these are N/A or 0; the stdout meter
-        // thread owns `kbps` and `total_bytes`.
+        // Ignored: the fan-out thread measures the output itself and owns
+        // `kbps` and `total_bytes`.
         "bitrate" | "total_size" => {}
         "fps" => st.fps = num(v).unwrap_or(st.fps),
         "speed" => st.speed = num(v).unwrap_or(st.speed),
@@ -2054,6 +2439,88 @@ fn capture_args(kind: &SourceKind, w: u32, h: u32, fps: u32) -> Result<Vec<Strin
 }
 
 // ----------------------------------------------------------------------------
+// Text overlays (v1.6.0)
+// ----------------------------------------------------------------------------
+const TEXT_LAYOUTS: [&str; 4] = ["", "lower_third", "clock", "brb"];
+
+/// Where a preset lands on the canvas: (x, y, w, h). Pure.
+fn text_geometry(layout: &str, cw: i32, ch: i32) -> (i32, i32, i32, i32) {
+    match layout {
+        "lower_third" => (cw / 20, ch * 3 / 4, cw * 9 / 20, ch / 7),
+        "clock" => (cw - cw / 6 - 20, 20, cw / 6, ch / 12),
+        "brb" => (0, 0, cw, ch),
+        _ => (cw / 4, ch * 2 / 5, cw / 2, ch / 5),
+    }
+}
+
+/// Escape a path for a quoted filter option value. Pure.
+fn filter_path(p: &str) -> String {
+    p.replace('\\', "/")
+        .replace(':', "\\:")
+        .replace('\'', "'\\\\\\''")
+}
+
+fn text_font() -> Option<&'static str> {
+    let c: &[&str] = if cfg!(windows) {
+        &["C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/arial.ttf"]
+    } else if cfg!(target_os = "macos") {
+        &["/System/Library/Fonts/Helvetica.ttc"]
+    } else {
+        &["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
+    };
+    c.iter().copied().find(|p| Path::new(p).is_file())
+}
+
+/// ffmpeg argv rendering white text on black; the brightness becomes alpha.
+/// `file` holds the literal text (no expansion, so nothing can be injected).
+fn text_args(file: Option<&str>, lines: &[&str], w: u32, h: u32) -> Vec<String> {
+    let longest = lines
+        .iter()
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let size = (f64::from(h) * 0.7 / lines.len().max(1) as f64)
+        .min(f64::from(w) * 0.92 / (longest as f64 * 0.62))
+        .max(8.0) as u32;
+    let src = match file {
+        Some(f) => format!("textfile='{}':expansion=none", filter_path(f)),
+        None => "text='%{localtime\\:%T}'".to_string(),
+    };
+    let font = text_font()
+        .map(|f| format!(":fontfile='{}'", filter_path(f)))
+        .unwrap_or_default();
+    let vf = format!(
+        "drawtext={src}{font}:fontsize={size}:fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2"
+    );
+    let input = format!("color=c=black:s={w}x{h}:r=2,format={PIX}");
+    let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin"]
+        .map(str::to_string)
+        .to_vec();
+    if file.is_none() {
+        a.push("-re".into()); // the clock ticks in real time
+    }
+    a.extend(["-f".into(), "lavfi".into(), "-i".into(), input]);
+    if file.is_some() {
+        a.extend(["-frames:v".into(), "1".into()]);
+    }
+    a.extend(["-vf", &vf, "-f", "rawvideo", "-pix_fmt", PIX, "pipe:1"].map(str::to_string));
+    a
+}
+
+/// White-on-black coverage (BGRA) -> straight-alpha text over a black backdrop.
+fn text_pixels(buf: &mut [u8], rgb: (u8, u8, u8), backdrop: u8) {
+    let (r, g, b) = (u32::from(rgb.0), u32::from(rgb.1), u32::from(rgb.2));
+    let bg = u32::from(backdrop);
+    for px in buf.as_chunks_mut::<4>().0 {
+        let a = u32::from(px[2]);
+        let out = a + bg * (255 - a) / 255;
+        let mix = |c: u32| (c * a).checked_div(out).unwrap_or(0).min(255) as u8;
+        *px = [mix(b), mix(g), mix(r), out as u8];
+    }
+}
+
+// ----------------------------------------------------------------------------
 // Source runtime (one per distinct source signature; shared across scenes)
 // ----------------------------------------------------------------------------
 struct SourceRuntime {
@@ -2151,8 +2618,76 @@ impl SourceRuntime {
                     })
                     .ok();
             }
+            SourceKind::Text {
+                text,
+                r,
+                g,
+                b,
+                backdrop,
+                clock: false,
+                ..
+            } => {
+                let (rgb, bg, text) = ((*r, *g, *b), *backdrop, text.replace('|', "\n"));
+                let file = std::env::temp_dir().join(format!(
+                    "litecast_text_{}_{}.txt",
+                    std::process::id(),
+                    rand_hex()
+                ));
+                let (slot, opaque, stop, status, log, ff) = (
+                    rt.slot.clone(),
+                    rt.opaque.clone(),
+                    rt.stop.clone(),
+                    rt.status.clone(),
+                    ctx.log.clone(),
+                    ctx.ffmpeg.clone(),
+                );
+                let need = w as usize * h as usize * 4;
+                rt.thread = thread::Builder::new()
+                    .name(format!("txt-{name}"))
+                    .spawn(move || {
+                        let res = fs::write(&file, &text)
+                            .map_err(|e| format!("cannot write text file: {e}"))
+                            .and_then(|()| {
+                                let lines: Vec<&str> = text.lines().collect();
+                                let args = text_args(Some(&file.to_string_lossy()), &lines, w, h);
+                                run_tool(
+                                    &ff,
+                                    &args,
+                                    None,
+                                    need as u64,
+                                    Duration::from_secs(20),
+                                    Some(&stop),
+                                )
+                            });
+                        let _ = fs::remove_file(&file);
+                        match res {
+                            Ok((mut buf, _, _)) if buf.len() == need => {
+                                text_pixels(&mut buf, rgb, bg);
+                                opaque.store(all_opaque(&buf), Relaxed);
+                                *lock(&slot) = Some(Arc::new(buf));
+                                *lock(&status) = "ok".into();
+                            }
+                            Ok((_, e, _)) | Err(e) => {
+                                let e = truncate_chars(e.trim(), 200);
+                                log.log(format!("[{name}] text render failed: {e}"));
+                                *lock(&status) = format!("error: {e}");
+                            }
+                        }
+                    })
+                    .ok();
+            }
             kind => {
-                let args = match capture_args(kind, w, h, ctx.fps) {
+                let mut tint = None;
+                let res = match kind {
+                    SourceKind::Text {
+                        r, g, b, backdrop, ..
+                    } => {
+                        tint = Some(((*r, *g, *b), *backdrop));
+                        Ok(text_args(None, &["00:00:00"], w, h))
+                    }
+                    _ => capture_args(kind, w, h, ctx.fps),
+                };
+                let args = match res {
                     Ok(a) => a,
                     Err(e) => {
                         *lock(&rt.status) = format!("error: {e}");
@@ -2173,6 +2708,7 @@ impl SourceRuntime {
                     child: rt.child.clone(),
                     status: rt.status.clone(),
                     noloop_media,
+                    tint,
                 };
                 rt.thread = thread::Builder::new()
                     .name(format!("cap-{name}"))
@@ -2206,6 +2742,8 @@ struct CapCfg {
     child: Arc<Mutex<Option<Child>>>,
     status: Arc<Mutex<String>>,
     noloop_media: bool,
+    /// v1.6.0: (text colour, backdrop alpha) for the clock overlay.
+    tint: Option<((u8, u8, u8), u8)>,
 }
 
 /// Supervised capture: spawns ffmpeg, reads fixed-size frames, restarts with
@@ -2260,6 +2798,9 @@ fn capture_loop(c: CapCfg) {
                         break;
                     }
                     Err(_) => break,
+                }
+                if let Some((rgb, bg)) = c.tint {
+                    text_pixels(&mut buf, rgb, bg);
                 }
                 // Alpha scan is O(n); sample it rather than every frame.
                 if frames.is_multiple_of(60) {
@@ -2568,12 +3109,6 @@ fn comp_loop(sh: Arc<CompShared>, pv: Arc<PreviewShared>) {
 // ----------------------------------------------------------------------------
 const MAX_DESTINATIONS: usize = 8;
 
-/// fifo pseudo-muxer options for every stream slave: each destination
-/// reconnects on its own (OBS-like: 2 s delay, 25 tries) without restarting
-/// the encoder or disturbing the other destinations.
-const FIFO_OPTS: &str = "attempt_recovery=1:recover_any_error=1:recovery_wait_time=2:\
-max_recovery_attempts=25:drop_pkts_on_overflow=1:restart_with_keyframe=1:queue_size=600";
-
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 struct Destination {
@@ -2675,8 +3210,8 @@ fn guess_service(url: &str) -> &'static str {
     }
 }
 
-/// URL/key characters that are safe both as an ffmpeg argument and inside the
-/// tee muxer slave list (where | [ ] \ are syntax). Rejecting beats escaping.
+/// URL/key characters: printable ASCII without quoting or bracket characters
+/// (nothing a real ingest URL needs). Rejecting beats escaping.
 fn url_chars_ok(s: &str) -> bool {
     s.chars()
         .all(|c| c.is_ascii_graphic() && !"|[]\\'\"<>`{}^".contains(c))
@@ -2941,38 +3476,22 @@ fn encoder_args(
             p(&[&local_file_arg(t)]);
         }
         OutKind::Stream => {
-            // ONE encode fanned out by tee; each slave sits behind a fifo so a
-            // slow/dead destination neither blocks nor kills the others and
-            // reconnects on its own. FLV/TS slaves need codec extradata up
-            // front when muxed through tee, hence global_header.
-            let slaves = targets
-                .iter()
-                .map(|t| {
-                    if t.to_ascii_lowercase().starts_with("srt://") {
-                        format!("[f=mpegts:onfail=ignore]{t}")
-                    } else {
-                        format!("[f=flv:flvflags=no_duration_filesize:onfail=ignore]{t}")
-                    }
-                })
-                .chain(std::iter::once(
-                    // v1.5.0: byte meter. The tee muxer reports no bitrate, so one
-                    // extra MPEG-TS slave goes to stdout where a thread counts it.
-                    "[f=mpegts:onfail=ignore]pipe:1".to_string(),
-                ))
-                .collect::<Vec<_>>()
-                .join("|");
+            // v1.6.0: ONE encode to MPEG-TS on stdout; LiteCast fans it out to
+            // one relay per destination, which is what makes per-destination
+            // throughput measurable. global_header: FLV needs extradata.
+            // v1.6.0 FIX: the generated silence never ends, so without this
+            // ffmpeg ignored our EOF on stop and had to be killed after 15 s.
+            if silent {
+                p(&["-shortest"]);
+            }
             p(&[
                 "-flags:v",
                 "+global_header",
                 "-flags:a",
                 "+global_header",
                 "-f",
-                "tee",
-                "-use_fifo",
-                "1",
-                "-fifo_options",
-                FIFO_OPTS,
-                &slaves,
+                "mpegts",
+                "pipe:1",
             ]);
         }
     }
@@ -4433,8 +4952,9 @@ struct OutputSession {
     frames: Arc<AtomicU64>,
     last_err: Arc<Mutex<String>>,
     label: String,
-    /// Stream only: (name, url, last error time) per destination.
+    /// Stream only: per-destination link state and throughput.
     health: DestHealth,
+    relays: Vec<Relay>,
     /// v1.5.0: encoder stats from `-progress` (stream only).
     stats: Arc<Mutex<StreamStats>>,
     /// Native audio: pipe-feeding thread, its ffmpeg URL, and the hub.
@@ -4469,7 +4989,7 @@ impl OutputSession {
         cmd.args(&args)
             .stdin(Stdio::piped())
             .stdout(if kind == OutKind::Stream {
-                Stdio::piped() // byte meter (see encoder_args)
+                Stdio::piped() // TS fan-out (see encoder_args)
             } else {
                 Stdio::null()
             })
@@ -4487,32 +5007,56 @@ impl OutputSession {
         let health: DestHealth = Arc::new(Mutex::new(
             targets
                 .iter()
-                .map(|(n, u)| (n.clone(), u.clone(), None, 0))
+                .map(|(n, _)| Link {
+                    name: n.clone(),
+                    ..Default::default()
+                })
                 .collect(),
         ));
         let stats: Arc<Mutex<StreamStats>> = Arc::default();
-        if let Some(o) = child.stdout.take() {
-            spawn_meter(o, stats.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut relays = Vec::new();
+        if kind == OutKind::Stream
+            && let Some(o) = child.stdout.take()
+        {
+            let mut feeds = Vec::new();
+            for (idx, (name, url)) in targets.iter().enumerate() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let backlog = Arc::new(AtomicUsize::new(0));
+                let slot: Arc<Mutex<Option<Child>>> = Arc::default();
+                let cfg = RelayCfg {
+                    idx,
+                    name: name.clone(),
+                    ffmpeg: s.ffmpeg_path.clone(),
+                    args: relay_args(url),
+                    log: log.clone(),
+                    links: health.clone(),
+                    stop: stop.clone(),
+                    last_err: last_err.clone(),
+                };
+                let (b2, s2) = (backlog.clone(), slot.clone());
+                let t = thread::Builder::new()
+                    .name(format!("relay-{idx}"))
+                    .spawn(move || relay_loop(cfg, rx, b2, s2))
+                    .map_err(|e| e.to_string())?;
+                feeds.push(Feed {
+                    tx,
+                    backlog,
+                    child: slot.clone(),
+                });
+                relays.push(Relay {
+                    child: slot,
+                    thread: t,
+                });
+            }
+            // About 6 s of output may queue before a link counts as stalled.
+            let limit = ((s.video_kbps as usize + s.audio_kbps as usize) * 750).max(4 << 20);
+            spawn_fanout(o, stats.clone(), health.clone(), feeds, limit);
         }
-        // Per-destination health: any ffmpeg error line naming a destination's
-        // URL marks it as reconnecting for the next 10 s.
+        // Encoder stderr only carries -progress and its own errors now.
         let hook: Option<LineHook> = (kind == OutKind::Stream).then(|| {
-            let (h, st) = (health.clone(), stats.clone());
-            Box::new(move |line: &str| {
-                if parse_progress_line(line, &mut lock(&st)) {
-                    return true;
-                }
-                for d in lock(&h).iter_mut() {
-                    if line.contains(d.1.as_str()) {
-                        // A new burst (>3 s after the previous error) = one reconnect.
-                        if d.2.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
-                            d.3 = d.3.saturating_add(1);
-                        }
-                        d.2 = Some(Instant::now());
-                    }
-                }
-                false
-            }) as LineHook
+            let st = stats.clone();
+            Box::new(move |line: &str| parse_progress_line(line, &mut lock(&st))) as LineHook
         });
         let drain = child.stderr.take().and_then(|e| {
             spawn_stderr_drain_hook(e, tag.into(), log.clone(), last_err.clone(), hook)
@@ -4520,8 +5064,9 @@ impl OutputSession {
         let sess = Self {
             kind,
             child: Arc::new(Mutex::new(Some(child))),
-            stop: Arc::new(AtomicBool::new(false)),
+            stop,
             dead: Arc::new(AtomicBool::new(false)),
+            relays,
             writer: None,
             drain,
             started: Instant::now(),
@@ -4561,16 +5106,11 @@ impl OutputSession {
         Ok(sess)
     }
 
-    /// "Kick ✓, Rumble ⟳" — ⟳ = error seen in the last 10 s (fifo reconnecting).
+    /// "Kick ✓, Rumble ⟳" — ⟳ = reconnecting, … = still connecting.
     fn health_summary(&self) -> String {
         lock(&self.health)
             .iter()
-            .map(|(n, _, t, _)| {
-                let bad = t
-                    .map(|t| t.elapsed() < Duration::from_secs(10))
-                    .unwrap_or(false);
-                format!("{n} {}", if bad { "⟳" } else { "✓" })
-            })
+            .map(|l| format!("{} {}", l.name, l.state().chars().next().unwrap_or('?')))
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -4579,15 +5119,12 @@ impl OutputSession {
     fn health_report(&self, target_kbps: u32) -> String {
         let st = lock(&self.stats).clone();
         let dests = lock(&self.health).clone();
-        let bad: Vec<bool> = dests
-            .iter()
-            .map(|d| d.2.is_some_and(|t| t.elapsed() < Duration::from_secs(10)))
-            .collect();
+        let bad = dests.iter().filter(|d| d.failing()).count();
         let (verdict, _) = health_verdict(
             &st,
             st.updated
                 .is_none_or(|t| t.elapsed() > Duration::from_secs(5)),
-            bad.iter().filter(|b| **b).count(),
+            bad,
             dests.len(),
             self.audio_drops
                 .as_ref()
@@ -4618,24 +5155,18 @@ impl OutputSession {
             Some(_) => o += "Audio         ok\n",
             None => o += "Audio         silent track (no device)\n",
         }
-        o += "\nDestinations\n";
-        for (d, b) in dests.iter().zip(&bad) {
-            let last =
-                d.2.map(|t| format!("  last error {}s ago", t.elapsed().as_secs()))
-                    .unwrap_or_default();
+        o += "\nDestinations      state            kbps      sent MB  reconnects\n";
+        for d in &dests {
             o += &format!(
-                "  {:<14}{}  reconnects {}{}\n",
-                truncate_chars(&d.0, 13),
-                if *b {
-                    "⟳ reconnecting"
-                } else {
-                    "✓ connected   "
-                },
-                d.3,
-                last
+                "  {:<15} {:<15} {:>6.0} {:>11.1} {:>8}\n",
+                truncate_chars(&d.name, 14),
+                d.state(),
+                d.live_kbps(),
+                d.bytes as f64 / 1_048_576.0,
+                d.reconnects
             );
         }
-        o += "\nBitrate is the encoder's total output (video + audio, TS-muxed), measured\nlocally; speed 1.00x = real time. ffmpeg's tee muxer gives no per-destination\nthroughput, so each destination shows link state and reconnect count only.\n";
+        o += "\nPer-destination kbps is what each link actually accepts (measured\nlocally). A link well below the total is the slow one.\n";
         o
     }
 
@@ -4738,8 +5269,32 @@ impl OutputSession {
                         }
                     }
                 }
+                // v1.6.0: relays end on their own once the encoder's output
+                // closes; a stalled one is killed.
+                let t = Instant::now();
+                for r in self.relays.drain(..) {
+                    while !r.thread.is_finished() && t.elapsed() < Duration::from_secs(8) {
+                        thread::sleep(Duration::from_millis(30));
+                    }
+                    if !r.thread.is_finished()
+                        && let Some(c) = lock(&r.child).as_mut()
+                    {
+                        let _ = c.kill();
+                    }
+                    let _ = r.thread.join();
+                }
                 if let Some(d) = self.drain.take() {
                     let _ = d.join();
+                }
+                for l in lock(&self.health).iter() {
+                    if self.kind == OutKind::Stream {
+                        log.log(format!(
+                            "[{tag}:{}] sent {:.1} MB, reconnects {}",
+                            l.name,
+                            l.bytes as f64 / 1_048_576.0,
+                            l.reconnects
+                        ));
+                    }
                 }
                 log.log(format!(
                     "[{tag}] stopped ({} frames, {}){}",
@@ -4754,6 +5309,12 @@ impl OutputSession {
             })
             .ok()
     }
+}
+
+/// Has the current recording file reached a split limit? Pure.
+fn split_due(elapsed: Duration, bytes: u64, max_min: u32, max_mb: u32) -> bool {
+    (max_min > 0 && elapsed >= Duration::from_secs(u64::from(max_min) * 60))
+        || (max_mb > 0 && bytes >= u64::from(max_mb) * 1_000_000)
 }
 
 fn writer_loop(
@@ -5653,20 +6214,13 @@ fn build_ui(
                 };
                 draw_pill(cx, y + 3, tw, h - 6, c);
                 set_draw_color(Color::White);
-                draw_text2(
-                    &label_escape(t),
-                    cx,
-                    y + 3,
-                    tw,
-                    h - 6,
-                    Align::Center | Align::Inside,
-                );
+                draw_text2(t, cx, y + 3, tw, h - 6, Align::Center | Align::Inside);
                 cx += tw + 8;
             }
             set_font(Font::Helvetica, 12);
             set_draw_color(Color::from_rgb(200, 204, 214));
             draw_text2(
-                &label_escape(&m.text),
+                &m.text,
                 cx + 2,
                 y,
                 (x + w - cx - 6).max(0),
@@ -5845,7 +6399,7 @@ fn pick_region() -> Option<(i32, i32, i32, i32)> {
 /// Add/Edit source dialog. Returns (name, kind) on OK.
 fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, SourceKind)> {
     let mut win = Window::default()
-        .with_size(580, 440)
+        .with_size(580, 476)
         .center_screen()
         .with_label(if init.is_some() {
             "Edit Source"
@@ -5855,7 +6409,7 @@ fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, Source
     let mut name = Input::new(170, 14, 390, 26, "Name:");
     let mut kind = Choice::new(170, 48, 390, 26, "Type:");
     kind.add_choice(
-        "Display Capture|Webcam \\/ Video Device|Media File|Image|Color|Window Capture",
+        "Display Capture|Webcam \\/ Video Device|Media File|Image|Color|Window Capture|Text \\/ Clock",
     );
     let mut target = Input::new(170, 82, 290, 26, "Display / Device / Path:");
     let mut browse = Button::new(466, 82, 94, 26, "Browse…");
@@ -5875,11 +6429,16 @@ fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, Source
     let mut color_btn = Button::new(170, 282, 140, 26, "Pick colour…");
     let mut swatch = Frame::new(320, 282, 60, 26, None);
     swatch.set_frame(FrameType::DownBox);
-    let mut hint = Frame::new(20, 316, 540, 66, None);
+    let mut preset = Choice::new(450, 282, 110, 26, "Preset:");
+    preset.add_choice("Custom|Lower third|Clock|BRB card");
+    preset.set_value(0);
+    let mut backdrop = CheckButton::new(170, 316, 160, 26, "Dark backdrop");
+    let mut clock = CheckButton::new(340, 316, 160, 26, "Show local time");
+    let mut hint = Frame::new(20, 352, 540, 66, None);
     hint.set_align(Align::Left | Align::Inside | Align::Wrap | Align::Top);
     hint.set_label_size(12);
-    let mut ok = Button::new(370, 396, 90, 30, "OK");
-    let mut cancel = Button::new(470, 396, 90, 30, "Cancel");
+    let mut ok = Button::new(370, 432, 90, 30, "OK");
+    let mut cancel = Button::new(470, 432, 90, 30, "Cancel");
     win.end();
 
     let screens = screens_px();
@@ -5954,6 +6513,22 @@ fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, Source
                 }
                 SourceKind::Image { path } => target.set_value(path),
                 SourceKind::Color { r, g, b } => color.set((*r, *g, *b)),
+                SourceKind::Text {
+                    text,
+                    r,
+                    g,
+                    b,
+                    backdrop: bd,
+                    clock: ck,
+                    layout,
+                } => {
+                    target.set_value(text);
+                    color.set((*r, *g, *b));
+                    backdrop.set_checked(*bd > 0);
+                    clock.set_checked(*ck);
+                    let i = TEXT_LAYOUTS.iter().position(|l| l == layout);
+                    preset.set_value(i.unwrap_or(0) as i32);
+                }
                 SourceKind::Window {
                     target: t,
                     cursor: c,
@@ -6096,6 +6671,27 @@ fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, Source
         });
     }
 
+    {
+        let (mut target, mut name, backdrop, clock) = (
+            target.clone(),
+            name.clone(),
+            backdrop.clone(),
+            clock.clone(),
+        );
+        preset.set_callback(move |c| {
+            let (n, t, bd, ck) = match c.value() {
+                1 => ("Lower third", "Your Name|Your title", true, false),
+                2 => ("Clock", "", true, true),
+                3 => ("BRB card", "Be Right Back", true, false),
+                _ => return,
+            };
+            name.set_value(n);
+            target.set_value(t);
+            backdrop.set_checked(bd);
+            clock.set_checked(ck);
+        });
+    }
+
     let names = [
         "Display Capture",
         "Webcam",
@@ -6103,6 +6699,7 @@ fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, Source
         "Image",
         "Color",
         "Window Capture",
+        "Text",
     ];
     let update = |k: i32,
                   pick_btn: &mut Button,
@@ -6132,7 +6729,15 @@ fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, Source
         on(looping, k == 2);
         on(wsize, k == 1);
         on(wfps, k == 1);
-        on(color_btn, k == 4);
+        on(color_btn, k == 4 || k == 6);
+        target.set_label(if k == 6 {
+            "Text:"
+        } else {
+            "Display / Device / Path:"
+        });
+        if let Some(mut p) = target.parent() {
+            p.redraw(); // the outside label is painted by the parent
+        }
         hint.set_label(match k {
             0 if cfg!(windows) => "Target 'desktop' captures the region below. Use 'title=Window Title' to capture one window.",
             0 if cfg!(target_os = "macos") => "Target is the AVFoundation screen index (usually 1). Region is cropped from it.",
@@ -6142,6 +6747,7 @@ fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, Source
             3 => "PNG/JPEG/etc. Transparency is preserved.",
             5 if cfg!(windows) => "Press Detect and pick a window (exact title is matched). Keep it open and not minimised (a minimised window captures black). Use 1:1 after resizing the window.",
             5 => "Press Detect and pick a window (X11 id). The window must stay visible and unobscured (x11grab reads screen pixels); not for pure-Wayland apps.",
+            6 => "Type the text above; | starts a new line. Presets set up a lower third, a clock or a full-screen BRB card. Needs an ffmpeg with drawtext.",
             _ => "Solid colour fill. Combine with opacity for tints.",
         });
     };
@@ -6154,6 +6760,18 @@ fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, Source
             let k = kind.value();
             if k != last_k {
                 // Swap default target when the user changes type on a fresh source.
+                for w in [&mut preset as &mut dyn WidgetExt, &mut backdrop, &mut clock] {
+                    if k == 6 {
+                        w.activate();
+                    } else {
+                        w.deactivate();
+                    }
+                }
+                if k == 6 && init.is_none() {
+                    color.set((255, 255, 255));
+                    swatch.set_color(Color::White);
+                    swatch.redraw();
+                }
                 if last_k >= 0 {
                     let t = target.value();
                     let was_default = t.is_empty()
@@ -6167,7 +6785,7 @@ fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, Source
                         });
                     }
                     if names.contains(&name.value().as_str()) {
-                        name.set_value(names[k.clamp(0, 5) as usize]);
+                        name.set_value(names[k.clamp(0, 6) as usize]);
                     }
                 }
                 let (mut a, mut b, mut c, mut d) = (rx.clone(), ry.clone(), rw.clone(), rh.clone());
@@ -6246,6 +6864,27 @@ fn source_dialog(init: Option<&Source>, st: &Settings) -> Option<(String, Source
                 target: t,
                 cursor: cursor.is_checked(),
             }),
+            6 if t.is_empty() && !clock.is_checked() => Err("Type the text to show.".into()),
+            6 => {
+                let (r, g, b) = color.get();
+                let layout = TEXT_LAYOUTS
+                    .get(preset.value().max(0) as usize)
+                    .copied()
+                    .unwrap_or("");
+                Ok(SourceKind::Text {
+                    text: truncate_chars(&t, 200),
+                    r,
+                    g,
+                    b,
+                    backdrop: match (backdrop.is_checked(), layout) {
+                        (false, _) => 0,
+                        (true, "brb") => 255,
+                        (true, _) => 170,
+                    },
+                    clock: clock.is_checked(),
+                    layout: layout.into(),
+                })
+            }
             _ => {
                 let (r, g, b) = color.get();
                 Ok(SourceKind::Color { r, g, b })
@@ -6310,7 +6949,7 @@ fn hotkeys_dialog(cur: &Settings) -> Option<(bool, Vec<Hotkey>)> {
     on.clone().set_checked(cur.hotkeys_on);
     let mut note = Frame::new(15, 38, 610, 36, None);
     note.set_label(if cfg!(windows) {
-        "Use modifier + key, e.g. Ctrl+Alt+R, Ctrl+Shift+F5, Alt+Right. Leave blank to unbind."
+        "Click a field and press the combination (with Ctrl, Alt, Shift or Win). Backspace unbinds."
     } else {
         "System-wide hotkeys are only available on Windows; bindings are still saved in the profile."
     });
@@ -6336,6 +6975,7 @@ fn hotkeys_dialog(cur: &Settings) -> Option<(bool, Vec<Hotkey>)> {
             .map(|h| h.keys.clone())
             .unwrap_or_default();
         inp.set_value(&k);
+        capture_keys(&mut inp);
         rows.push((id.to_string(), inp));
     }
     let mut status = Frame::new(15, 330, 610, 40, None);
@@ -7277,7 +7917,7 @@ fn dest_edit_dialog(init: Option<&Destination>, ff: &FfInfo) -> Option<Destinati
 
 fn settings_dialog(cur: &Settings, ff: &FfInfo) -> Option<Settings> {
     let mut win = Window::default()
-        .with_size(640, 620)
+        .with_size(640, 654)
         .center_screen()
         .with_label("Settings");
     let x = 190;
@@ -7312,6 +7952,12 @@ fn settings_dialog(cur: &Settings, ff: &FfInfo) -> Option<Settings> {
     );
     fmt_hint.set_label_size(11);
     fmt_hint.set_align(Align::Left | Align::Inside);
+    let r = row(26);
+    let mut split_min = IntInput::new(x, r, 60, 26, "Split every (min):");
+    let mut split_gb = fltk::input::FloatInput::new(x + 170, r, 60, 26, "or (GB):");
+    let mut split_hint = Frame::new(x + 240, r, 190, 26, "0 = one file");
+    split_hint.set_label_size(11);
+    split_hint.set_align(Align::Left | Align::Inside);
     let r = row(26);
     let mut dest_sum = Frame::new(x, r, 330, 26, "Stream destinations:");
     dest_sum.set_frame(FrameType::DownBox);
@@ -7366,10 +8012,12 @@ fn settings_dialog(cur: &Settings, ff: &FfInfo) -> Option<Settings> {
         },
         enc_list.join(", ")
     )));
-    let mut ok = Button::new(430, 576, 90, 30, "OK");
-    let mut cancel = Button::new(530, 576, 90, 30, "Cancel");
+    let mut ok = Button::new(430, 610, 90, 30, "OK");
+    let mut cancel = Button::new(530, 610, 90, 30, "Cancel");
     win.end();
 
+    split_min.set_value(&cur.rec_split_min.to_string());
+    split_gb.set_value(&(f64::from(cur.rec_split_mb) / 1000.0).to_string());
     cw.set_value(&cur.canvas_w.to_string());
     chh.set_value(&cur.canvas_h.to_string());
     fps.set_value(&cur.fps.to_string());
@@ -7538,6 +8186,15 @@ fn settings_dialog(cur: &Settings, ff: &FfInfo) -> Option<Settings> {
             .copied()
             .unwrap_or("none")
             .to_string();
+        match split_min.value().trim().parse::<u32>() {
+            Ok(v) if v <= 1440 => s.rec_split_min = v,
+            _ => errs.push("Split minutes must be 0..1440.".into()),
+        }
+        match split_gb.value().trim().parse::<f64>() {
+            Ok(0.0) => s.rec_split_mb = 0,
+            Ok(v) if (0.1..=1000.0).contains(&v) => s.rec_split_mb = (v * 1000.0) as u32,
+            _ => errs.push("Split size must be 0 or 0.1..1000 GB.".into()),
+        }
         s.rec_dir = recdir.value().trim().to_string();
         s.destinations = dests.borrow().clone();
         s.mic_device = mic.value().trim().to_string();
@@ -7591,6 +8248,10 @@ struct AppState {
     auto_stream: Option<(Instant, Duration)>,
     auto_stream_stop: Option<Instant>,
     rec_path: Option<PathBuf>,
+    /// v1.6.0: previous split file, kept recording until the new one runs.
+    retiring: Option<(OutputSession, Option<PathBuf>)>,
+    rec_began: Instant,
+    split_retry_at: Instant,
     /// Running audio engine (live meters); outputs hold their own Arc.
     audio_hub: Option<Arc<AudioHub>>,
     /// Live DSP parameters shared with the mixer thread.
@@ -7814,7 +8475,7 @@ impl AppState {
         let live = self.stream.is_some() || self.stream_retry.is_some();
         // v1.4.0: the button itself shows state and elapsed time.
         let rec_lbl = match &self.rec {
-            Some(r) => format!("■ Stop Rec  {}", fmt_dur(r.started.elapsed())),
+            Some(_) => format!("■ Stop Rec  {}", fmt_dur(self.rec_began.elapsed())),
             None => "● Record".to_string(),
         };
         let live_lbl = match (&self.stream, self.stream_retry) {
@@ -7927,6 +8588,72 @@ impl AppState {
     }
 
     fn start_record(&mut self) -> Result<(), String> {
+        self.start_record_file()?;
+        self.rec_began = Instant::now();
+        Ok(())
+    }
+
+    /// v1.6.0: gapless split. The old encoder keeps writing until the new one
+    /// has a second of video, so no frames are lost between files.
+    fn split_tick(&mut self) {
+        if let Some((old, old_path)) = self.retiring.take() {
+            let fps = u64::from(self.prof.settings.fps);
+            match &self.rec {
+                Some(new) if !new.alive() => {
+                    self.log
+                        .log("[rec] new split file failed; continuing in the previous one");
+                    if let Some(h) = self.rec.take().and_then(|n| n.begin_stop(self.log.clone())) {
+                        self.stoppers.push(h);
+                    }
+                    (self.rec, self.rec_path) = (Some(old), old_path);
+                    self.split_retry_at = Instant::now() + Duration::from_secs(60);
+                }
+                Some(new)
+                    if new.frames.load(Relaxed) < fps
+                        && new.started.elapsed() < Duration::from_secs(5) =>
+                {
+                    self.retiring = Some((old, old_path));
+                }
+                _ => {
+                    if let Some(h) = old.begin_stop(self.log.clone()) {
+                        self.stoppers.push(h);
+                    }
+                    if let Some(p) = old_path {
+                        self.log.log(format!("[rec] finalising {}", p.display()));
+                    }
+                }
+            }
+            return;
+        }
+        let (min, mb) = (
+            self.prof.settings.rec_split_min,
+            self.prof.settings.rec_split_mb,
+        );
+        let Some(r) = &self.rec else { return };
+        if (min == 0 && mb == 0) || Instant::now() < self.split_retry_at {
+            return;
+        }
+        let bytes = self
+            .rec_path
+            .as_ref()
+            .and_then(|p| fs::metadata(p).ok())
+            .map_or(0, |m| m.len());
+        if !split_due(r.started.elapsed(), bytes, min, mb) {
+            return;
+        }
+        let Some(old) = self.rec.take() else { return };
+        let old_path = self.rec_path.take();
+        match self.start_record_file() {
+            Ok(()) => self.retiring = Some((old, old_path)),
+            Err(e) => {
+                self.log.log(format!("[rec] split failed: {e}"));
+                (self.rec, self.rec_path) = (Some(old), old_path);
+                self.split_retry_at = Instant::now() + Duration::from_secs(60);
+            }
+        }
+    }
+
+    fn start_record_file(&mut self) -> Result<(), String> {
         let comp = self.comp.as_ref().ok_or("pipeline not running")?.sh.clone();
         let s = self.prof.settings.clone();
         let dir = PathBuf::from(&s.rec_dir);
@@ -7949,6 +8676,11 @@ impl AppState {
         Ok(())
     }
     fn stop_record(&mut self) {
+        if let Some((old, _)) = self.retiring.take()
+            && let Some(h) = old.begin_stop(self.log.clone())
+        {
+            self.stoppers.push(h);
+        }
         if let Some(r) = self.rec.take() {
             if let Some(h) = r.begin_stop(self.log.clone()) {
                 self.stoppers.push(h);
@@ -8098,6 +8830,7 @@ impl AppState {
             .store(((pw.max(0) as u64) << 32) | ph.max(0) as u64, Relaxed);
 
         // Output health.
+        self.split_tick();
         if self.rec.as_ref().map(|r| !r.alive()).unwrap_or(false) {
             let err = self
                 .rec
@@ -8283,7 +9016,11 @@ impl AppState {
         let mut parts: Vec<String> = vec![];
         if let Some(r) = &self.rec {
             pills.push((
-                format!("● REC {}{}", fmt_dur(r.started.elapsed()), r.drop_note()),
+                format!(
+                    "● REC {}{}",
+                    fmt_dur(self.rec_began.elapsed()),
+                    r.drop_note()
+                ),
                 0,
             ));
         }
@@ -8484,6 +9221,9 @@ impl AppState {
                             let tw = (cw as i32 / 4).max(2);
                             let th = ((tw as f64 * sh as f64 / sw as f64).round() as i32).max(2);
                             (cw as i32 - tw - 20, ch as i32 - th - 20, tw, th)
+                        }
+                        SourceKind::Text { layout, .. } => {
+                            text_geometry(layout, cw as i32, ch as i32)
                         }
                         _ => (0, 0, cw as i32, ch as i32),
                     };
@@ -8865,7 +9605,15 @@ impl AppState {
             }
             Msg::Hotkeys => {
                 let cur = self.prof.settings.clone();
-                if let Some((on, keys)) = hotkeys_dialog(&cur) {
+                // v1.6.0: registered hotkeys swallow their keys system-wide, so
+                // release them while the dialog is capturing.
+                let mut off = cur.clone();
+                off.hotkeys_on = false;
+                hotkeys_apply(&off);
+                let res = hotkeys_dialog(&cur);
+                self.apply_hotkeys(false);
+                lock(&HOT_Q).clear();
+                if let Some((on, keys)) = res {
                     self.prof.settings.hotkeys_on = on;
                     self.prof.settings.hotkeys = keys;
                     self.apply_hotkeys(true);
@@ -9225,6 +9973,9 @@ fn main() {
         dsp: Arc::new(Mutex::new(AudioDsp::default())),
         meters: meters.clone(),
         rec_path: None,
+        retiring: None,
+        rec_began: Instant::now(),
+        split_retry_at: Instant::now(),
         health_win: None,
     };
     st.log_ff();
@@ -9503,7 +10254,7 @@ mod tests {
             assert!(!j.contains("thread_queue_size"), "major {major}");
         }
 
-        // Stream, no audio, two destinations: silent track + tee/fifo fan-out.
+        // Stream, no audio, two destinations: silent track + TS output for the relays.
         s.audio_api = "none".into();
         let a = encoder_args(
             &s,
@@ -9522,10 +10273,14 @@ mod tests {
                 && j.contains("-c:a aac")
         );
         assert!(j.contains("-vsync cfr") && j.contains("nal-hrd=cbr"));
-        assert!(j.contains("-f tee -use_fifo 1") && j.contains("+global_header"));
-        assert_eq!(
-            a.last().unwrap(),
-            "[f=flv:flvflags=no_duration_filesize:onfail=ignore]rtmps://k/app/key1|[f=mpegts:onfail=ignore]srt://h:1?streamid=x|[f=mpegts:onfail=ignore]pipe:1"
+        assert!(j.contains("-f mpegts pipe:1") && j.contains("+global_header"));
+        assert_eq!(a.last().unwrap(), "pipe:1");
+        let r = relay_args("rtmps://k/app/key1").join(" ");
+        assert!(r.contains("-c copy -f flv") && r.ends_with("rtmps://k/app/key1"));
+        assert!(
+            relay_args("SRT://h:1?streamid=x")
+                .join(" ")
+                .contains("-c copy -f mpegts")
         );
     }
 
@@ -10395,5 +11150,47 @@ xwininfo: Window id: 0x3a1 (the root window) (has no name)
         assert!(read_full(&mut &[1u8, 2, 3, 4, 5, 6, 7, 8][..], &mut v).unwrap());
         assert!(!read_full(&mut &[][..], &mut v).unwrap());
         assert!(read_full(&mut &[1u8, 2][..], &mut v).is_err());
+    }
+
+    #[test]
+    fn v160_split_hotkey_capture_text_and_links() {
+        let m = |n: u64| Duration::from_secs(n * 60);
+        assert!(!split_due(m(500), u64::MAX, 0, 0));
+        assert!(split_due(m(10), 0, 10, 0) && !split_due(m(9), 0, 10, 0));
+        assert!(split_due(m(0), 2_000_000_000, 0, 2000));
+        assert!(!split_due(m(0), 1_999_999_999, 0, 2000));
+
+        // Every captured binding must parse back to the same combination.
+        for key in [
+            0x61, 0x7a, 0x30, 0xffbe, 0xffd5, 0xff51, 0xff56, 0x20, 0xffff,
+        ] {
+            let n = hotkey_name(HK_CTRL | HK_SHIFT, key).unwrap();
+            assert_eq!(parse_hotkey(&n).unwrap().0, HK_CTRL | HK_SHIFT, "{n}");
+        }
+        assert_eq!(hotkey_name(HK_ALT, 0xff55).as_deref(), Some("Alt+PageUp"));
+        assert_eq!(hotkey_name(0, 0x61), None);
+        assert_eq!(hotkey_name(HK_CTRL, 0xffe3), None); // a bare modifier
+
+        // Coverage -> alpha: background, full glyph, with and without box.
+        let mut px = [0, 0, 0, 255, 255, 255, 255, 255];
+        text_pixels(&mut px, (10, 20, 30), 0);
+        assert_eq!(px, [0, 0, 0, 0, 30, 20, 10, 255]);
+        let mut px = [0, 0, 0, 255];
+        text_pixels(&mut px, (10, 20, 30), 170);
+        assert_eq!(px, [0, 0, 0, 170]);
+        assert_eq!(filter_path(r"C:\a b"), r"C\:/a b");
+        assert_eq!(text_geometry("brb", 1920, 1080), (0, 0, 1920, 1080));
+
+        let mut l = Link::default();
+        assert_eq!(l.state(), "… connecting");
+        l.sent(0); // nothing written yet: not connected
+        assert_eq!(l.state(), "… connecting");
+        l.sent(125_000);
+        assert_eq!((l.state(), l.bytes), ("✓ connected", 125_000));
+        l.fail();
+        assert_eq!(
+            (l.state(), l.reconnects, l.live_kbps()),
+            ("⟳ reconnecting", 1, 0.0)
+        );
     }
 }

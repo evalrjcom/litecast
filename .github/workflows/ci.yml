@@ -93,7 +93,7 @@ jobs:
           echo "recorded $f with $n frames"
           [ "$n" -ge 60 ] || { echo "::error::smoke recording too short ($n frames)"; exit 1; }
 
-      - name: Multistream smoke test (--stream, tee + fifo)
+      - name: Multistream smoke test (--stream, one relay per destination)
         run: |
           set -euo pipefail
           T="$RUNNER_TEMP/ms"; mkdir -p "$T"
@@ -124,6 +124,34 @@ jobs:
             echo "destination $i: video=$v audio=$a packets"
             [ "${v:-0}" -ge 90 ] && [ "${a:-0}" -ge 100 ] || { echo "::error::destination $i incomplete"; exit 1; }
           done
+
+      - name: Text overlay and recording split test
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP/split"; mkdir -p "$T/rec"
+          cat > "$T/profile.json" <<JSON
+          {"format":1,
+           "settings":{"canvas_w":640,"canvas_h":360,"fps":30,"audio_api":"none",
+                       "rec_dir":"$T/rec","rec_format":"mkv","rec_split_min":1},
+           "scenes":[{"name":"T","sources":[
+             {"id":1,"name":"Card","kind":{"type":"text","text":"Be Right Back","r":255,"g":255,"b":255,"backdrop":255,"clock":false,"layout":"brb"},
+              "visible":true,"x":0,"y":0,"w":640,"h":360,"opacity":255},
+             {"id":2,"name":"Clock","kind":{"type":"text","text":"","r":255,"g":255,"b":0,"backdrop":170,"clock":true,"layout":"clock"},
+              "visible":true,"x":420,"y":20,"w":200,"h":60,"opacity":255}]}],
+           "current":0}
+          JSON
+          LITECAST_LOG=1 timeout 150 xvfb-run -a -s "-screen 0 1280x720x24" \
+            ./target/release/litecast --profile "$T/profile.json" --record 68 2> "$T/log.txt"
+          cat "$T/log.txt"
+          if grep -q "text render failed" "$T/log.txt"; then echo "::error::text overlay failed"; exit 1; fi
+          n=$(ls "$T"/rec/*.mkv | wc -l)
+          [ "$n" -eq 2 ] || { echo "::error::expected 2 split files, got $n"; exit 1; }
+          total=0
+          for f in "$T"/rec/*.mkv; do
+            c=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 "$f")
+            echo "$f: $c frames"; total=$((total + c))
+          done
+          [ "$total" -ge 1950 ] || { echo "::error::frames lost across the split ($total)"; exit 1; }
 
       - name: Window capture test (X11 window id via xwininfo)
         run: |
